@@ -1,0 +1,31 @@
+# Build outputs
+/build/
+/out/
+/x64/
+/Debug/
+/Release/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.tlog
+*.log
+
+# Compiled shader bytecode cache
+shaders/cache/
+*.cso
+
+# Local user runtime settings
+settings.ini
+
+# Unused debug DirectML DLL
+third_party/directml/bin/x64-win/DirectML.Debug.dll
+
+# IDE / OS
+.vs/
+.vscode/
+*.user
+*.suo
+.DS_Store
+Thumbs.db

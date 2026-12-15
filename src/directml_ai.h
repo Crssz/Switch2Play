@@ -1,0 +1,106 @@
+#pragma once
+
+#include <windows.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct OnnxModelInfo {
+    std::wstring filename;   // e.g. L"ArtCNN_C4F32_DN.onnx"
+    std::wstring fullPath;
+    std::wstring displayName;
+};
+
+class DirectMLAiEngine {
+public:
+    DirectMLAiEngine();
+    ~DirectMLAiEngine();
+
+    bool initialize(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d3d11Ctx,
+                    const std::wstring& shaderDir, const std::wstring& modelsDir);
+    void shutdown();
+
+    void refreshModelList();
+    const std::vector<OnnxModelInfo>& models() const { return models_; }
+    int activeModelIndex() const { return activeModelIdx_; }
+    std::wstring activeModelLabel() const;
+    std::wstring statusText() const { return statusText_; }
+
+    bool loadModel(int index);
+    bool isAvailable() const { return initialized_; }
+    bool isModelLoaded() const { return modelLoaded_; }
+    uint32_t modelScale() const { return modelScale_; }
+    uint32_t modelChannels() const { return modelChannels_; }
+    bool modelIsFp16() const { return modelIsFp16_; }
+
+    // Runs zero-copy GPU inference on srcTex11 (inW x inH, RGBA16F).
+    // If resolveTo1x is true, output texture is (inW x inH) (performing 2x->1x SSAA if model is 2x).
+    // If resolveTo1x is false, output texture is (inW*scale x inH*scale).
+    // Returns the DX11 SRV of the output texture (or nullptr on error).
+    ID3D11ShaderResourceView* run(ID3D11Texture2D* srcTex11,
+                                  uint32_t inW, uint32_t inH,
+                                  float strength, bool resolveTo1x,
+                                  uint32_t& outW, uint32_t& outH);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
+    bool ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1x);
+    void waitGpuIdle();
+    void releaseIoResources();
+
+    std::wstring shaderDir_;
+    std::wstring modelsDir_;
+    std::vector<OnnxModelInfo> models_;
+    int activeModelIdx_ = -1;
+
+    bool initialized_ = false;
+    bool modelLoaded_ = false;
+    uint32_t modelScale_ = 1;
+    uint32_t modelChannels_ = 3;
+    bool modelIsFp16_ = false;
+    std::wstring statusText_;
+
+    // DX11 interop interfaces
+    Microsoft::WRL::ComPtr<ID3D11Device1> d3d11Dev1_;
+    Microsoft::WRL::ComPtr<ID3D11Device5> d3d11Dev5_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> d3d11Ctx4_;
+    Microsoft::WRL::ComPtr<ID3D11Fence> fence11_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> inSharedTex11_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> outSharedTex11_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outSharedSrv11_;
+
+    // DX12 + DirectML core
+    Microsoft::WRL::ComPtr<ID3D12Device> d3d12Dev_;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> cmdQueue_;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocPre_;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocPost_;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdListPre_;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdListPost_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence12_;
+    HANDLE fenceEvent_ = nullptr;
+    uint64_t fenceVal_ = 0;
+
+    // DX12 compute interop pipeline
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoTexToNchw_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> psoNchwToTex_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvUavHeap_;
+    uint32_t descSize_ = 0;
+
+    // Per-resolution shared textures & DirectML tensor buffers
+    uint32_t curInW_ = 0, curInH_ = 0;
+    uint32_t curOutW_ = 0, curOutH_ = 0;
+    bool curResolve1x_ = true;
+    Microsoft::WRL::ComPtr<ID3D12Resource> inSharedTex12_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> outSharedTex12_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> inDmlBuf12_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> outDmlBuf12_;
+};
