@@ -17,6 +17,7 @@
 #include "settings.h"
 #include "capture_video.h"
 #include "capture_audio.h"
+#include "log.h"
 #include "dx11_renderer.h"
 #include "overlay_ui.h"
 
@@ -249,10 +250,12 @@ public:
         uint32_t ch = std::max<uint32_t>(rc.bottom - rc.top, 64);
 
         if (!renderer_.initialize(hwnd_, cw, ch, exeDir_ + L"\\shaders", exeDir_ + L"\\models")) {
+            LOGE("D3D11 init failed: %ls", renderer_.lastError().c_str());
             MessageBoxW(hwnd_, renderer_.lastError().c_str(), L"Switch2Play — GPU Init Error", MB_ICONERROR);
             return false;
         }
         if (!ui_.initialize(renderer_.device())) {
+            LOGE("Direct2D UI overlay init failed");
             MessageBoxW(hwnd_, L"Failed to initialize Direct2D UI overlay", L"Switch2Play", MB_ICONERROR);
             return false;
         }
@@ -597,6 +600,7 @@ private:
                           (lastSample == 0 && captureStartQpc_ != 0 && qpcElapsedSec(captureStartQpc_, now) > 4.0);
         if (streamDead && (lastReconnectAttemptQpc_ == 0 || qpcElapsedSec(lastReconnectAttemptQpc_, now) >= 3.5)) {
             lastReconnectAttemptQpc_ = now;
+            LOGW("capture stream dead (running=%d), reconnecting", video_.isRunning() ? 1 : 0);
             discoverAndStartCapture();
         }
 
@@ -616,6 +620,7 @@ private:
                 if (qpcElapsedSec(pictureDetectStartQpc_, now) >= confirmSec) {
                     // Rising edge: confirmed live HDMI picture signal!
                     signalActive_ = true;
+                    LOGI("HDMI signal acquired");
                     pictureDetectStartQpc_ = 0;
                     noPictureStartQpc_ = 0;
                     video_.setStandbyMode(false);
@@ -662,6 +667,7 @@ private:
                 if (qpcElapsedSec(noPictureStartQpc_, now) >= lossDelay) {
                     // Falling edge: HDMI picture signal lost (Switch 2 asleep/off)
                     signalActive_ = false;
+                    LOGI("HDMI signal lost after %.1fs", lossDelay);
                     noPictureStartQpc_ = 0;
                     pictureDetectStartQpc_ = 0;
                     renderer_.clearSignal();
@@ -710,9 +716,11 @@ private:
 
         if (devices_.empty()) {
             statusMsg_ = L"No video capture devices found. Connect AVerMedia GC553G2 and press R to retry.";
+            LOGW("no video capture devices found");
             updateTrayTooltip();
             return;
         }
+        LOGI("enumerated %zu capture device(s), selected #%d", devices_.size(), activeDevIdx_);
 
         // Match preferred device (AVerMedia Live Gamer Ultra 2.1)
         std::wstring pref = ToLowerW(settings_.preferredVideoDevice);
@@ -742,6 +750,7 @@ private:
         modes_ = VideoCapture::enumerateModes(devices_[activeDevIdx_].symbolicLink);
         if (modes_.empty()) {
             statusMsg_ = L"Capture device opened, but no supported video modes reported.";
+            LOGW("device '%ls' reported no video modes", devices_[activeDevIdx_].friendlyName.c_str());
             return;
         }
 
@@ -755,8 +764,13 @@ private:
         syncCaptureStandby();
         if (video_.start(devices_[activeDevIdx_].symbolicLink, modes_[activeModeIdx_])) {
             statusMsg_.clear();
+            LOGI("capture started: '%ls' mode #%d (%ux%u@%g)",
+                 devices_[activeDevIdx_].friendlyName.c_str(), activeModeIdx_,
+                 modes_[activeModeIdx_].width, modes_[activeModeIdx_].height,
+                 modes_[activeModeIdx_].fps());
         } else {
             statusMsg_ = video_.lastError();
+            LOGE("capture start failed: %ls", video_.lastError().c_str());
         }
     }
 
@@ -846,6 +860,7 @@ private:
     }
 
     void shutdown() {
+        LOGI("shutdown");
         removeTrayIcon();
         if (appIcon_) {
             DestroyIcon(appIcon_);
@@ -1078,6 +1093,9 @@ private:
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    s2p::log::init();
+    LOGI("Switch2Play starting");
+
     // Ensure only one instance holds the capture card; focus existing instance if launched again
     HANDLE singleMutex = CreateMutexW(nullptr, TRUE, L"Local\\Switch2Play_SingleInstance_Mutex");
     if (singleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {

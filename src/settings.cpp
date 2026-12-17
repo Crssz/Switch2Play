@@ -1,6 +1,14 @@
 #include "settings.h"
+#include "platform_utils.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#endif
 #include <algorithm>
 #include <cstdio>
 
@@ -48,6 +56,7 @@ const wchar_t* ToString(ColorRangeMode m) {
     }
 }
 
+#ifdef _WIN32
 static float ReadIniFloat(const wchar_t* sec, const wchar_t* key, float defVal, const wchar_t* path) {
     wchar_t buf[64]{};
     GetPrivateProfileStringW(sec, key, L"", buf, 64, path);
@@ -158,3 +167,159 @@ bool AppSettings::save(const std::wstring& path) const {
     WriteIniInt(L"AutoSignal", L"StartInTray", startInTray ? 1 : 0, p);
     return true;
 }
+#else
+static std::string TrimAscii(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return {};
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+bool AppSettings::load(const std::wstring& path) {
+    std::string u8path = s2p::WideToUtf8(path);
+    std::ifstream ifs(u8path);
+    if (!ifs.is_open()) return false;
+
+    std::map<std::string, std::map<std::string, std::string>> ini;
+    std::string section;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        std::string t = TrimAscii(line);
+        if (t.empty() || t[0] == ';' || t[0] == '#') continue;
+        if (t.front() == '[' && t.back() == ']') {
+            section = TrimAscii(t.substr(1, t.size() - 2));
+            continue;
+        }
+        size_t eq = t.find('=');
+        if (eq != std::string::npos) {
+            std::string k = TrimAscii(t.substr(0, eq));
+            std::string v = TrimAscii(t.substr(eq + 1));
+            ini[section][k] = v;
+        }
+    }
+
+    auto getStr = [&](const char* sec, const char* key, const std::wstring& def) -> std::wstring {
+        auto sit = ini.find(sec);
+        if (sit == ini.end()) return def;
+        auto kit = sit->second.find(key);
+        if (kit == sit->second.end()) return def;
+        return s2p::Utf8ToWide(kit->second);
+    };
+    auto getInt = [&](const char* sec, const char* key, int def) -> int {
+        auto sit = ini.find(sec);
+        if (sit == ini.end()) return def;
+        auto kit = sit->second.find(key);
+        if (kit == sit->second.end() || kit->second.empty()) return def;
+        try { return std::stoi(kit->second); } catch (...) { return def; }
+    };
+    auto getFloat = [&](const char* sec, const char* key, float def) -> float {
+        auto sit = ini.find(sec);
+        if (sit == ini.end()) return def;
+        auto kit = sit->second.find(key);
+        if (kit == sit->second.end() || kit->second.empty()) return def;
+        try { return std::stof(kit->second); } catch (...) { return def; }
+    };
+
+    preferredVideoDevice = getStr("Capture", "VideoDevice", preferredVideoDevice);
+    preferredAudioDevice = getStr("Capture", "AudioDevice", preferredAudioDevice);
+    selectedModeIndex = getInt("Capture", "ModeIndex", selectedModeIndex);
+
+    int aa = getInt("Image", "AAMode", (int)aaMode);
+    aaMode = static_cast<AntiAliasMode>(std::clamp(aa, 0, (int)AntiAliasMode::Count - 1));
+    aiStrength = std::clamp(getFloat("Image", "AIStrength", aiStrength), 0.0f, 1.0f);
+    temporalAAEnabled = getInt("Image", "TemporalAA", temporalAAEnabled ? 1 : 0) != 0;
+    taaStrength = std::clamp(getFloat("Image", "TAAStrength", taaStrength), 0.0f, 1.0f);
+    guidedChroma = getInt("Image", "GuidedChroma", guidedChroma ? 1 : 0) != 0;
+    debandStrength = std::clamp(getFloat("Image", "DebandStrength", debandStrength), 0.0f, 1.0f);
+    onnxModelIndex = std::max(0, getInt("Image", "OnnxModelIndex", onnxModelIndex));
+
+    int up = getInt("Image", "Upscaler", (int)upscaler);
+    upscaler = static_cast<UpscalerMode>(std::clamp(up, 0, (int)UpscalerMode::Count - 1));
+    int sl = getInt("Image", "ScaleLayout", (int)scaleLayout);
+    scaleLayout = static_cast<ScaleLayout>(std::clamp(sl, 0, (int)ScaleLayout::Count - 1));
+    int cr = getInt("Image", "ColorRange", (int)colorRange);
+    colorRange = static_cast<ColorRangeMode>(std::clamp(cr, 0, (int)ColorRangeMode::Count - 1));
+    rcasSharpness = std::clamp(getFloat("Image", "RCASSharpness", rcasSharpness), 0.0f, 1.0f);
+    hdrTonemap = getInt("Image", "HDRTonemap", hdrTonemap ? 1 : 0) != 0;
+
+    frameGenEnabled = getInt("FrameGen", "Enabled", frameGenEnabled ? 1 : 0) != 0;
+    fgFlowSmoothness = std::clamp(getFloat("FrameGen", "FlowSmoothness", fgFlowSmoothness), 0.0f, 1.0f);
+    fgSceneCutThreshold = std::clamp(getFloat("FrameGen", "SceneCutThreshold", fgSceneCutThreshold), 0.05f, 0.8f);
+    fgHudProtect = getInt("FrameGen", "HudProtect", fgHudProtect ? 1 : 0) != 0;
+
+    audioEnabled = getInt("Audio", "Enabled", audioEnabled ? 1 : 0) != 0;
+    audioMuted = getInt("Audio", "Muted", audioMuted ? 1 : 0) != 0;
+    audioVolume = std::clamp(getFloat("Audio", "Volume", audioVolume), 0.0f, 1.5f);
+
+    startFullscreen = getInt("Display", "StartFullscreen", startFullscreen ? 1 : 0) != 0;
+    allowTearing = getInt("Display", "AllowTearing", allowTearing ? 1 : 0) != 0;
+    showPerfHud = getInt("Display", "ShowPerfHud", showPerfHud ? 1 : 0) != 0;
+
+    autoDetectSignal = getInt("AutoSignal", "Enabled", autoDetectSignal ? 1 : 0) != 0;
+    autoFullscreenOnSignal = getInt("AutoSignal", "AutoFullscreen", autoFullscreenOnSignal ? 1 : 0) != 0;
+    autoStandbyOnSignalLoss = getInt("AutoSignal", "AutoStandby", autoStandbyOnSignalLoss ? 1 : 0) != 0;
+    signalLossDelaySec = std::clamp(getFloat("AutoSignal", "LossDelaySec", signalLossDelaySec), 2.0f, 30.0f);
+    startInTray = getInt("AutoSignal", "StartInTray", startInTray ? 1 : 0) != 0;
+    return true;
+}
+
+bool AppSettings::save(const std::wstring& path) const {
+    std::string u8path = s2p::WideToUtf8(path);
+    std::error_code ec;
+    std::filesystem::path p(u8path);
+    if (p.has_parent_path()) {
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    std::ofstream ofs(u8path);
+    if (!ofs.is_open()) return false;
+
+    auto fmtFloat = [](float v) {
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "%.3f", v);
+        return std::string(buf);
+    };
+
+    ofs << "[Capture]\n";
+    ofs << "VideoDevice=" << s2p::WideToUtf8(preferredVideoDevice) << "\n";
+    ofs << "AudioDevice=" << s2p::WideToUtf8(preferredAudioDevice) << "\n";
+    ofs << "ModeIndex=" << selectedModeIndex << "\n\n";
+
+    ofs << "[Image]\n";
+    ofs << "AAMode=" << (int)aaMode << "\n";
+    ofs << "AIStrength=" << fmtFloat(aiStrength) << "\n";
+    ofs << "TemporalAA=" << (temporalAAEnabled ? 1 : 0) << "\n";
+    ofs << "TAAStrength=" << fmtFloat(taaStrength) << "\n";
+    ofs << "GuidedChroma=" << (guidedChroma ? 1 : 0) << "\n";
+    ofs << "DebandStrength=" << fmtFloat(debandStrength) << "\n";
+    ofs << "OnnxModelIndex=" << onnxModelIndex << "\n";
+    ofs << "Upscaler=" << (int)upscaler << "\n";
+    ofs << "ScaleLayout=" << (int)scaleLayout << "\n";
+    ofs << "ColorRange=" << (int)colorRange << "\n";
+    ofs << "RCASSharpness=" << fmtFloat(rcasSharpness) << "\n";
+    ofs << "HDRTonemap=" << (hdrTonemap ? 1 : 0) << "\n\n";
+
+    ofs << "[FrameGen]\n";
+    ofs << "Enabled=" << (frameGenEnabled ? 1 : 0) << "\n";
+    ofs << "FlowSmoothness=" << fmtFloat(fgFlowSmoothness) << "\n";
+    ofs << "SceneCutThreshold=" << fmtFloat(fgSceneCutThreshold) << "\n";
+    ofs << "HudProtect=" << (fgHudProtect ? 1 : 0) << "\n\n";
+
+    ofs << "[Audio]\n";
+    ofs << "Enabled=" << (audioEnabled ? 1 : 0) << "\n";
+    ofs << "Muted=" << (audioMuted ? 1 : 0) << "\n";
+    ofs << "Volume=" << fmtFloat(audioVolume) << "\n\n";
+
+    ofs << "[Display]\n";
+    ofs << "StartFullscreen=" << (startFullscreen ? 1 : 0) << "\n";
+    ofs << "AllowTearing=" << (allowTearing ? 1 : 0) << "\n";
+    ofs << "ShowPerfHud=" << (showPerfHud ? 1 : 0) << "\n\n";
+
+    ofs << "[AutoSignal]\n";
+    ofs << "Enabled=" << (autoDetectSignal ? 1 : 0) << "\n";
+    ofs << "AutoFullscreen=" << (autoFullscreenOnSignal ? 1 : 0) << "\n";
+    ofs << "AutoStandby=" << (autoStandbyOnSignalLoss ? 1 : 0) << "\n";
+    ofs << "LossDelaySec=" << fmtFloat(signalLossDelaySec) << "\n";
+    ofs << "StartInTray=" << (startInTray ? 1 : 0) << "\n";
+    return ofs.good();
+}
+#endif

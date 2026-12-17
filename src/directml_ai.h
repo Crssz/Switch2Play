@@ -1,10 +1,12 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#endif
 
 #include <cstdint>
 #include <memory>
@@ -22,8 +24,12 @@ public:
     DirectMLAiEngine();
     ~DirectMLAiEngine();
 
+#ifdef _WIN32
     bool initialize(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d3d11Ctx,
                     const std::wstring& shaderDir, const std::wstring& modelsDir);
+#else
+    bool initialize(const std::wstring& modelsDir);
+#endif
     void shutdown();
 
     void refreshModelList();
@@ -39,6 +45,7 @@ public:
     uint32_t modelChannels() const { return modelChannels_; }
     bool modelIsFp16() const { return modelIsFp16_; }
 
+#ifdef _WIN32
     // Runs zero-copy GPU inference on srcTex11 (inW x inH, RGBA16F).
     // If resolveTo1x is true, output texture is (inW x inH) (performing 2x->1x SSAA if model is 2x).
     // If resolveTo1x is false, output texture is (inW*scale x inH*scale).
@@ -47,14 +54,17 @@ public:
                                   uint32_t inW, uint32_t inH,
                                   float strength, bool resolveTo1x,
                                   uint32_t& outW, uint32_t& outH);
+#endif
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
+#ifdef _WIN32
     bool ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1x);
     void waitGpuIdle();
     void releaseIoResources();
+#endif
 
     std::wstring shaderDir_;
     std::wstring modelsDir_;
@@ -68,6 +78,7 @@ private:
     bool modelIsFp16_ = false;
     std::wstring statusText_;
 
+#ifdef _WIN32
     // DX11 interop interfaces
     Microsoft::WRL::ComPtr<ID3D11Device1> d3d11Dev1_;
     Microsoft::WRL::ComPtr<ID3D11Device5> d3d11Dev5_;
@@ -103,4 +114,5 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> outSharedTex12_;
     Microsoft::WRL::ComPtr<ID3D12Resource> inDmlBuf12_;
     Microsoft::WRL::ComPtr<ID3D12Resource> outDmlBuf12_;
+#endif
 };

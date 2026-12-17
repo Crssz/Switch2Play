@@ -1,9 +1,20 @@
 #include "capture_video.h"
+#include "platform_utils.h"
+#ifdef _WIN32
 #include <mfapi.h>
+#else
+#include <chrono>
+#include <thread>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+
+static void PrintLine(const std::wstring& w) {
+    std::string u8 = s2p::WideToUtf8(w);
+    std::printf("%s", u8.c_str());
+}
 
 static void SampleYuvStats(const CapturedFrame& f) {
     if (f.data.empty() || f.width == 0 || f.height == 0) return;
@@ -63,14 +74,18 @@ static void SampleYuvStats(const CapturedFrame& f) {
     double meanY = sumY / std::max(count, 1);
     double varY = sumY2 / std::max(count, 1) - meanY * meanY;
     double stdY = std::sqrt(std::max(0.0, varY));
-    wprintf(L"  Frame #%llu (%ux%u %s): Y[min=%d max=%d mean=%.1f std=%.2f] U[%d..%d mean=%.1f] V[%d..%d mean=%.1f]\n",
-            (unsigned long long)f.sequence, f.width, f.height, ToString(f.format),
-            minY, maxY, meanY, stdY, minU, maxU, sumU / count, minV, maxV, sumV / count);
+    char buf[512]{};
+    std::string fmtU8 = s2p::WideToUtf8(ToString(f.format));
+    std::snprintf(buf, sizeof(buf),
+                  "  Frame #%llu (%ux%u %s): Y[min=%d max=%d mean=%.1f std=%.2f] U[%d..%d mean=%.1f] V[%d..%d mean=%.1f]\n",
+                  (unsigned long long)f.sequence, f.width, f.height, fmtU8.c_str(),
+                  minY, maxY, meanY, stdY, minU, maxU, sumU / count, minV, maxV, sumV / count);
+    std::printf("%s", buf);
     SignalMetrics sm = VideoCapture::analyzeFrame(f);
-    wprintf(L"    Analyzer -> hasPicture=%s (Y=%u..%u span=%u chromaSpan=%u active=%u/%u black=%u color=%u)\n",
-            sm.hasPicture ? L"YES" : (sm.isNoSignalBanner ? L"NO (No-Signal OSD banner)" : L"NO (blank/no-signal)"),
-            sm.minY, sm.maxY, sm.lumaSpan, sm.chromaSpan, sm.activeSamples, sm.totalSamples,
-            sm.pureBlackSamples, sm.coloredSamples);
+    std::printf("    Analyzer -> hasPicture=%s (Y=%u..%u span=%u chromaSpan=%u active=%u/%u black=%u color=%u)\n",
+                sm.hasPicture ? "YES" : (sm.isNoSignalBanner ? "NO (No-Signal OSD banner)" : "NO (blank/no-signal)"),
+                sm.minY, sm.maxY, sm.lumaSpan, sm.chromaSpan, sm.activeSamples, sm.totalSamples,
+                sm.pureBlackSamples, sm.coloredSamples);
 }
 
 int main(int argc, char** argv) {
@@ -83,26 +98,32 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--sec") == 0 && i + 1 < argc) probeSec = std::clamp(std::atoi(argv[++i]), 1, 30);
     }
 
+#ifdef _WIN32
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
+#endif
 
     auto devices = VideoCapture::enumerateDevices();
-    wprintf(L"Found %zu video capture device(s):\n", devices.size());
+    std::printf("Found %zu video capture device(s):\n", devices.size());
     for (size_t i = 0; i < devices.size(); ++i) {
-        wprintf(L"  [%zu] %s\n", i, devices[i].friendlyName.c_str());
+        std::printf("  [%zu] %s (%s)\n", i,
+                    s2p::WideToUtf8(devices[i].friendlyName).c_str(),
+                    s2p::WideToUtf8(devices[i].symbolicLink).c_str());
         auto modes = VideoCapture::enumerateModes(devices[i].symbolicLink);
         int best = VideoCapture::chooseBestAutoMode(modes);
         if (forcedMode >= 0 && forcedMode < (int)modes.size()) best = forcedMode;
-        wprintf(L"      %zu mode(s) (auto-best index: %d):\n", modes.size(), best);
+        std::printf("      %zu mode(s) (auto-best index: %d):\n", modes.size(), best);
         if (!probeSignal) {
             for (size_t m = 0; m < modes.size(); ++m) {
-                wprintf(L"        %s[%2zu] %s\n", (int)m == best ? L"* " : L"  ", m, modes[m].label.c_str());
+                std::printf("        %s[%2zu] %s\n", (int)m == best ? "* " : "  ", m,
+                            s2p::WideToUtf8(modes[m].label).c_str());
             }
         } else if (best >= 0) {
-            wprintf(L"      Probing stream on mode [%d] %s for %d seconds...\n", best, modes[best].label.c_str(), probeSec);
+            std::printf("      Probing stream on mode [%d] %s for %d seconds...\n", best,
+                        s2p::WideToUtf8(modes[best].label).c_str(), probeSec);
             VideoCapture cap;
             if (!cap.start(devices[i].symbolicLink, modes[best])) {
-                wprintf(L"      Start failed: %s\n", cap.lastError().c_str());
+                std::printf("      Start failed: %s\n", s2p::WideToUtf8(cap.lastError()).c_str());
             } else {
                 uint64_t lastSeq = 0;
                 CapturedFrame f, prev;
@@ -124,20 +145,29 @@ int main(int argc, char** argv) {
                                     sumDiff += d;
                                     n++;
                                 }
-                                wprintf(L"    Delta vs prev: diffPts=%d/%d avgDiff=%.3f\n", diffPts, n, sumDiff / std::max(n, 1));
+                                std::printf("    Delta vs prev: diffPts=%d/%d avgDiff=%.3f\n",
+                                            diffPts, n, sumDiff / std::max(n, 1));
                             }
                             prev = f;
                         }
                     }
+#ifdef _WIN32
                     Sleep(10);
+#else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+#endif
                 }
-                wprintf(L"      Total frames received in 2s: %d (measured %.1f fps)\n", got, cap.measuredFps());
+                std::printf("      Total frames received in %ds: %d (measured %.1f fps)\n",
+                            probeSec, got, cap.measuredFps());
                 cap.stop();
             }
         }
     }
 
+    (void)PrintLine;
+#ifdef _WIN32
     MFShutdown();
     CoUninitialize();
+#endif
     return 0;
 }

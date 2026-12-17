@@ -1,6 +1,6 @@
 # Switch2Play
 
-Low-latency Windows DirectX 11/12 Switch 2 monitor player built for the **AVerMedia Live Gamer Ultra 2.1 (GC553G2)** and **AMD Radeon AI PRO R9700** (or any DX11/DX12 GPU).
+Low-latency Switch 2 monitor player built for the **AVerMedia Live Gamer Ultra 2.1 (GC553G2)** and **AMD Radeon AI PRO R9700** (Windows DirectX 11/12 + DirectML, and Linux Wayland/Vulkan + V4L2 + PipeWire).
 
 ## Features
 - **4 Complete Image Quality Enhancement Options (All Stackable & Selectable in Settings):**
@@ -26,8 +26,9 @@ Low-latency Windows DirectX 11/12 Switch 2 monitor player built for the **AVerMe
   - Auto-opens borderless fullscreen when Switch 2 turns on and hides to the system tray (`~0% GPU`) when Switch 2 sleeps.
 
 ## Quick Start
-- Double-click **`Launch_Switch2Play.bat`** (or run `build\Release\Switch2Play.exe`).
-- Press **`Tab`** (or **`F1`**) to open the Settings Drawer and mix & match all 4 image quality options live, or press **`F4`** for split-screen Before/After comparison.
+- **Windows:** Double-click **`Launch_Switch2Play.bat`** (or run `build\Release\Switch2Play.exe`).
+- **Linux:** Run **`./Launch_Switch2Play.sh`** (or `./build/Switch2Play --show`).
+- Press **`Tab`** (or **`F1`**) to open the Settings Drawer and mix & match image quality options live, or press **`F4`** for split-screen Before/After comparison.
 
 ## Hotkeys
 | Key | Action |
@@ -44,8 +45,36 @@ Low-latency Windows DirectX 11/12 Switch 2 monitor player built for the **AVerMe
 | `H` | Hide to System Tray (Standby) |
 | `Esc` | Close menu or exit fullscreen |
 
+## Logs & Crash Reports
+
+Switch2Play writes a diagnostic log next to the executable:
+
+- `Switch2Play.log` — timestamped, thread-tagged lifecycle and error events
+  (capture start/stop, HDMI signal acquired/lost, renderer/capture/audio failures, shutdown).
+  Rotates to `Switch2Play.log.1` once it passes 8 MB.
+- `Switch2Play.crash.log` — written on a crash (SIGSEGV/SIGBUS/SIGABRT/SIGFPE/SIGILL on
+  Linux, unhandled exceptions and `std::terminate` on Windows): signal/exception context,
+  the last 512 log lines, and a native stack trace. The process then re-raises, so core
+  dumps still work on Linux.
+
+Set `S2P_LOG=debug|info|warn|error|off` (default `info`) to change verbosity, and
+`S2P_LOG_FILE=/path/to.log` to relocate the log. When investigating a crash, attach both
+files plus the last lines of `Switch2Play.log`.
+
 ## Rebuild from Source
+
+### Windows
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
+
+### Linux (Arch / CachyOS / Wayland / Vulkan)
+Requires `cmake`, `ninja`, `glslang` (`glslangValidator`), `sdl3`, `vulkan-icd-loader`, `cairo`, `pango`, and `libpulse` (PipeWire PulseAudio compat).
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/s2p_probe
+./Launch_Switch2Play.sh
+```
+*(Note: DirectML ONNX AI is Windows-only; on Linux, `DirectML_ONNX` and `DirectML_2x` cleanly fall back to ArtCNN Neural SSAA / AMD FSR 1.0, while Temporal Optical-Flow AA, ArtCNN C4F16 DN, Anime4K CNNs, CMAA2, SMAA 1×, Guided Chroma, Debanding, 2× Frame Generation, and RCAS run natively on Vulkan.)*

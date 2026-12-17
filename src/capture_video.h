@@ -1,6 +1,8 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -30,7 +32,11 @@ struct CaptureModeInfo {
     CapturePixelFormat format = CapturePixelFormat::Unknown;
     uint32_t nativeStreamIndex = 0;
     uint32_t nativeMediaTypeIndex = 0;
+#ifdef _WIN32
     GUID subtype{};
+#else
+    uint32_t v4l2PixelFormat = 0;
+#endif
     std::wstring label;
 
     double fps() const {
@@ -96,10 +102,12 @@ public:
     std::wstring lastError() const;
 
 private:
+#ifdef _WIN32
     class ReaderCallback;
     friend class ReaderCallback;
 
     void onSample(HRESULT hrStatus, DWORD dwStreamIndex, DWORD dwStreamFlags, LONGLONG llTimestamp, void* pSample);
+#endif
 
     struct Impl;
     Impl* impl_ = nullptr;

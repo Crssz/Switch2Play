@@ -1,17 +1,25 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
 #include <d3d11.h>
 #include <d2d1_1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
+#else
+struct _cairo;
+struct _cairo_surface;
+struct _PangoFontDescription;
+#endif
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include "settings.h"
 #include "capture_video.h"
-#include "dx11_renderer.h"
+#include "directml_ai.h"
+#include "render_stats.h"
 
 struct UiAction {
     bool settingsChanged = false;
@@ -30,9 +38,13 @@ public:
     OverlayUI();
     ~OverlayUI();
 
+#ifdef _WIN32
     bool initialize(ID3D11Device* d3dDevice);
-    void shutdown();
     void releaseSwapchainTargets();
+#else
+    bool initialize();
+#endif
+    void shutdown();
 
     bool isMenuOpen() const { return menuOpen_; }
     void setMenuOpen(bool open) { menuOpen_ = open; }
@@ -44,6 +56,7 @@ public:
     void onMouseUp();
     bool onMouseWheel(float delta);
 
+#ifdef _WIN32
     void render(ID3D11Texture2D* backbuffer,
                 uint32_t winW, uint32_t winH, float dpiScale,
                 const AppSettings& settings,
@@ -57,6 +70,21 @@ public:
                 const std::wstring& statusMessage,
                 bool startWithWindows,
                 bool showQuickHint);
+#else
+    // Renders overlay into internal premultiplied BGRA8 buffer. Returns nullptr if nothing is visible.
+    const uint8_t* renderToBuffer(uint32_t winW, uint32_t winH, float dpiScale,
+                                  const AppSettings& settings,
+                                  const RenderStats& stats,
+                                  const std::vector<CaptureDeviceInfo>& devices,
+                                  int activeDeviceIdx,
+                                  const std::vector<CaptureModeInfo>& modes,
+                                  int activeModeIdx,
+                                  const std::vector<OnnxModelInfo>& dmlModels,
+                                  const std::wstring& audioDeviceName,
+                                  const std::wstring& statusMessage,
+                                  bool startWithOs,
+                                  bool showQuickHint);
+#endif
 
 private:
     enum class WidgetKind {
@@ -66,20 +94,37 @@ private:
         Slider
     };
 
+#ifdef _WIN32
+    using RectF = D2D1_RECT_F;
+#else
+    struct RectF {
+        float left = 0.0f;
+        float top = 0.0f;
+        float right = 0.0f;
+        float bottom = 0.0f;
+    };
+#endif
+
+    struct ColorF {
+        float r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
+    };
+
     struct Widget {
         int id = 0;
         WidgetKind kind = WidgetKind::ActionButton;
-        D2D1_RECT_F rect{};
+        RectF rect{};
         float sliderVal = 0.0f;
         float sliderMin = 0.0f;
         float sliderMax = 1.0f;
     };
 
+    void applySliderValue(int id, float v, AppSettings& settings, UiAction& outAction);
+
+#ifdef _WIN32
     bool ensureRenderTarget(ID3D11Texture2D* backbuffer);
     void drawRoundedCard(D2D1_RECT_F r, float radius, D2D1_COLOR_F fill, D2D1_COLOR_F border, float borderW = 1.0f);
     void drawText(const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* fmt, D2D1_COLOR_F col,
                   DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING);
-    void applySliderValue(int id, float v, AppSettings& settings, UiAction& outAction);
 
     Microsoft::WRL::ComPtr<ID2D1Factory1> d2dFactory_;
     Microsoft::WRL::ComPtr<ID2D1Device> d2dDevice_;
@@ -94,6 +139,23 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtSmall_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtMono_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+#else
+    enum class Align { Left, Center, Right };
+    bool ensureSurface(uint32_t w, uint32_t h);
+    void drawRoundedCard(RectF r, float radius, ColorF fill, ColorF border, float borderW = 1.0f);
+    void drawText(const std::wstring& s, RectF r, _PangoFontDescription* font, ColorF col, Align align = Align::Left);
+
+    _cairo_surface* surface_ = nullptr;
+    _cairo* cr_ = nullptr;
+    uint32_t surfW_ = 0;
+    uint32_t surfH_ = 0;
+    _PangoFontDescription* fontTitle_ = nullptr;
+    _PangoFontDescription* fontSection_ = nullptr;
+    _PangoFontDescription* fontBody_ = nullptr;
+    _PangoFontDescription* fontSmall_ = nullptr;
+    _PangoFontDescription* fontMono_ = nullptr;
+    float fontScale_ = 0.0f;
+#endif
 
     bool menuOpen_ = false;
     float dpiScale_ = 1.0f;
