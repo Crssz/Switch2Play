@@ -66,6 +66,41 @@ AudioPassthrough::AudioPassthrough() = default;
 
 AudioPassthrough::~AudioPassthrough() {
     stop();
+    // Bounded wait for a worker blocked in pa_simple_read. If it still has
+    // not exited, detaching is the only remaining option; by this point the
+    // object has been a long-lived app member and the process is exiting.
+    for (int i = 0; i < 200 && workerAlive_.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    reapFinished();
+    if (thread_.joinable()) thread_.detach();
+}
+
+void AudioPassthrough::reapFinished() {
+    if (thread_.joinable() && !workerAlive_.load(std::memory_order_acquire)) {
+        thread_.join();
+    }
+}
+
+void AudioPassthrough::spawnWorker(const std::wstring& captureDeviceId) {
+    reapFinished();
+    if (workerAlive_.load(std::memory_order_acquire)) {
+        restartPending_ = true;
+        return;
+    }
+    stopRequested_.store(false, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
+    workerAlive_.store(true, std::memory_order_release);
+    thread_ = std::thread(&AudioPassthrough::workerLoop, this, captureDeviceId, ++gen_);
+}
+
+void AudioPassthrough::poll() {
+    reapFinished();
+    if (restartPending_ && wantRunning_ &&
+        !workerAlive_.load(std::memory_order_acquire)) {
+        restartPending_ = false;
+        spawnWorker(activeId_);
+    }
 }
 
 std::vector<AudioDeviceInfo> AudioPassthrough::enumerateCaptureDevices() {
@@ -130,13 +165,13 @@ std::vector<AudioDeviceInfo> AudioPassthrough::enumerateCaptureDevices() {
 
 bool AudioPassthrough::start(const std::wstring& preferredCaptureSubstr) {
     stop();
-    lastError_.clear();
+    setLastError(L"");
     activeName_.clear();
 
     auto devs = enumerateCaptureDevices();
     if (devs.empty()) {
-        lastError_ = L"No audio capture devices found (PulseAudio/PipeWire)";
-        LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
+        setLastError(L"No audio capture devices found (PulseAudio/PipeWire)");
+        LOGE("%s", s2p::WideToUtf8(lastError()).c_str());
         return false;
     }
 
@@ -153,36 +188,49 @@ bool AudioPassthrough::start(const std::wstring& preferredCaptureSubstr) {
         }
     }
     if (chosen < 0) {
-        lastError_ = L"AVerMedia audio input not detected";
-        LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
+        setLastError(L"AVerMedia audio input not detected");
+        LOGE("%s", s2p::WideToUtf8(lastError()).c_str());
         return false;
     }
 
     activeName_ = devs[chosen].friendlyName;
     activeId_ = devs[chosen].id;
-    stopRequested_.store(false, std::memory_order_release);
-    running_.store(true, std::memory_order_release);
-    thread_ = std::thread(&AudioPassthrough::workerLoop, this, devs[chosen].id, ++gen_);
+    wantRunning_ = true;
+    // If the previous worker is still alive, poll() spawns this one once it
+    // exits; never run two workers (or detach one) at the same time.
+    if (workerAlive_.load(std::memory_order_acquire)) {
+        restartPending_ = true;
+    } else {
+        spawnWorker(activeId_);
+    }
     return true;
 }
 
 void AudioPassthrough::restart() {
-    stopRequested_.store(true, std::memory_order_release);
-    const uint32_t g = ++gen_;
-    if (thread_.joinable()) thread_.detach();
-    lastError_.clear();
-    stopRequested_.store(false, std::memory_order_release);
-    running_.store(true, std::memory_order_release);
-    thread_ = std::thread(&AudioPassthrough::workerLoop, this, activeId_, g);
+    wantRunning_ = true;
+    setLastError(L"");
+    if (workerAlive_.load(std::memory_order_acquire)) {
+        // Old worker may be stuck in pa_simple_read. Ask it to exit and let
+        // poll() spawn the replacement after it does; spawning now would
+        // either detach it (use-after-free on this object, unbounded blocked
+        // threads) or run two workers racing on lastError_.
+        if (!restartPending_) {
+            requestWorkerStop();
+            restartPending_ = true;
+        }
+        return;
+    }
+    spawnWorker(activeId_);
 }
 
 void AudioPassthrough::stop() {
-    stopRequested_.store(true, std::memory_order_release);
-    // join() can hang forever on a worker stuck in a starved pa_simple_read;
-    // the worker exits by itself on stopRequested (or generation bump).
-    if (thread_.joinable()) {
-        thread_.detach();
-    }
+    wantRunning_ = false;
+    restartPending_ = false;
+    requestWorkerStop();
+    // join() can hang forever on a worker stuck in a starved pa_simple_read,
+    // so only reap it once it has exited (poll() does this every frame);
+    // the thread stays joinable and owned, never detached while running.
+    reapFinished();
     running_.store(false, std::memory_order_release);
 }
 
@@ -228,8 +276,8 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
         if (!cap || !play) {
             if (cap) pa_simple_free(cap);
             if (play) pa_simple_free(play);
-            lastError_ = L"Audio stream open failed: " + s2p::Utf8ToWide(pa_strerror(err));
-            LOGW("%s (retrying in %d ms)", s2p::WideToUtf8(lastError_).c_str(), backoffMs);
+            setLastError(L"Audio stream open failed: " + s2p::Utf8ToWide(pa_strerror(err)));
+            LOGW("%s (retrying in %d ms)", s2p::WideToUtf8(lastError()).c_str(), backoffMs);
             if (!sleepUntilStop(stopRequested_, backoffMs)) break;
             backoffMs = std::min(backoffMs * 2, 2000);
             continue;
@@ -237,11 +285,28 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
         backoffMs = 250;
         lastDataMs_.store(nowMs(), std::memory_order_relaxed);
 
+        // One block is 5 ms, so a read/write taking >> that means the device
+        // stalled: Bluetooth multipoint headsets suspend/vanish their A2DP
+        // sink for seconds when a phone grabs them, and pa_simple_write has
+        // no timeout. The call eventually returns with a backlog of stale
+        // capture frames queued behind it, which would play as a glitch
+        // burst. Treat any such stall as a dead stream: reopening drops the
+        // stale backlog and resyncs to the (returned) sink.
+        constexpr int64_t kStallMs = 100;
+        uint32_t blocksSinceLatencyCheck = 0;
+        pa_usec_t prevLatency = 0;
         bool streamDead = false;
         while (!stopRequested_.load(std::memory_order_acquire) && gen_.load(std::memory_order_acquire) == gen && !streamDead) {
-            if (pa_simple_read(cap, buf.data(), buf.size() * sizeof(float), &err) < 0) {
-                lastError_ = L"Audio read error: " + s2p::Utf8ToWide(pa_strerror(err));
-                LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
+            const auto readStart = std::chrono::steady_clock::now();
+            int readRc = pa_simple_read(cap, buf.data(), buf.size() * sizeof(float), &err);
+            const auto writeStart = std::chrono::steady_clock::now();
+            int64_t readMs = std::chrono::duration_cast<std::chrono::milliseconds>(writeStart - readStart).count();
+            if (readRc < 0) {
+                setLastError(L"Audio read error: " + s2p::Utf8ToWide(pa_strerror(err)));
+                LOGE("%s", s2p::WideToUtf8(lastError()).c_str());
+                streamDead = true;
+            } else if (readMs > kStallMs) {
+                LOGW("audio capture stalled (%lld ms), resyncing", (long long)readMs);
                 streamDead = true;
             } else {
                 lastDataMs_.store(nowMs(), std::memory_order_relaxed);
@@ -256,9 +321,37 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
                 }
 
                 if (pa_simple_write(play, buf.data(), buf.size() * sizeof(float), &err) < 0) {
-                    lastError_ = L"Audio playback error: " + s2p::Utf8ToWide(pa_strerror(err));
-                    LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
+                    setLastError(L"Audio playback error: " + s2p::Utf8ToWide(pa_strerror(err)));
+                    LOGE("%s", s2p::WideToUtf8(lastError()).c_str());
                     streamDead = true;
+                } else {
+                    int64_t writeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - writeStart).count();
+                    if (writeMs > kStallMs) {
+                        LOGW("audio playback stalled (%lld ms, sink switched/suspended?), resyncing",
+                             (long long)writeMs);
+                        streamDead = true;
+                    } else if (++blocksSinceLatencyCheck >= 100) {  // ~0.5 s
+                        blocksSinceLatencyCheck = 0;
+                        pa_usec_t latency = pa_simple_get_latency(play, &err);
+                        if (err == 0) {
+                            // Normal Bluetooth latency is a steady ~0.25 s.
+                            // Far above that, or a sudden jump (sink was
+                            // recreated while a phone held the headset and
+                            // stale audio queued behind it), the queued audio
+                            // is old: drop it instead of playing a glitch
+                            // burst of delayed sound.
+                            bool stale = latency > 750000 ||
+                                         (prevLatency > 0 && latency > prevLatency + 200000);
+                            if (stale) {
+                                LOGW("audio playback latency %llu ms (was %llu ms), flushing stale queue",
+                                     (unsigned long long)(latency / 1000),
+                                     (unsigned long long)(prevLatency / 1000));
+                                pa_simple_flush(play, nullptr);
+                            }
+                            prevLatency = latency;
+                        }
+                    }
                 }
             }
         }
@@ -280,4 +373,6 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
     if (gen_.load(std::memory_order_acquire) == gen) {
         running_.store(false, std::memory_order_release);
     }
+    // Last member access: poll()/stop() join only after this store.
+    workerAlive_.store(false, std::memory_order_release);
 }

@@ -226,6 +226,7 @@ public:
 
         while (running_) {
             tray_.poll();
+            audio_.poll();  // reap exited audio worker; spawn pending restart
             SDL_Event ev{};
             while (SDL_PollEvent(&ev)) {
                 handleEvent(ev);
