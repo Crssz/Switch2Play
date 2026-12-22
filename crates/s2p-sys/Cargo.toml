@@ -1,0 +1,6 @@
+[package]
+name = "s2p-sys"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

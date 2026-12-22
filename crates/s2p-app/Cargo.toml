@@ -1,0 +1,17 @@
+[package]
+name = "s2p-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Switch2Play 2.0 application binary"
+
+[[bin]]
+name = "switch2play"
+path = "src/main.rs"
+
+[dependencies]
+s2p-core = { path = "../s2p-core" }
+s2p-capture = { path = "../s2p-capture" }
+s2p-render = { path = "../s2p-render" }
+s2p-ui = { path = "../s2p-ui" }
+s2p-sys = { path = "../s2p-sys" }

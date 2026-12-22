@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/s2p-core",
+    "crates/s2p-capture",
+    "crates/s2p-render",
+    "crates/s2p-ui",
+    "crates/s2p-sys",
+    "crates/s2p-app",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"

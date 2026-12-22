@@ -1,0 +1,8 @@
+[package]
+name = "s2p-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core configuration, version metadata, logging, and render stats for Switch2Play 2.0"
+
+[dependencies]

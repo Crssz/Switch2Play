@@ -1,23 +1,21 @@
-# Build outputs
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.rlib
+*.rmeta
+
+# Legacy build & shader cache outputs
 /build/
 /out/
-/x64/
-/Debug/
-/Release/
-*.exe
-*.obj
-*.pdb
-*.ilk
-*.exp
-*.tlog
-*.log
-
-# Compiled shader bytecode cache
+/shaders_spv/
 shaders/cache/
 *.cso
+*.spv
 
-# Local user runtime settings
+# Runtime logs & local user config
+*.log
 settings.ini
+*.lock
 
 # Unused debug DirectML DLL
 third_party/directml/bin/x64-win/DirectML.Debug.dll
@@ -25,7 +23,9 @@ third_party/directml/bin/x64-win/DirectML.Debug.dll
 # IDE / OS
 .vs/
 .vscode/
+.idea/
 *.user
 *.suo
+*.swp
 .DS_Store
 Thumbs.db
