@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -34,6 +35,7 @@ public:
     // Reap a finished worker and spawn a pending restart. Call every frame.
     void poll();
 
+#ifdef _WIN32
     bool isRunning() const { return running_.load(std::memory_order_acquire); }
     void setMuted(bool m) { muted_.store(m, std::memory_order_relaxed); }
     bool isMuted() const { return muted_.load(std::memory_order_relaxed); }
@@ -54,6 +56,16 @@ public:
         if (last == 0) return false;
         return nowMs() - last > thresholdMs;
     }
+#else
+    bool isRunning() const;
+    void setMuted(bool m);
+    bool isMuted() const;
+    void setVolume(float v);
+    float volume() const;
+    std::wstring activeDeviceName() const { return activeName_; }
+    std::wstring lastError() const;
+    bool isStalled(int64_t thresholdMs) const;
+#endif
     static int64_t nowMs() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
@@ -61,6 +73,7 @@ public:
     }
 
 private:
+#ifdef _WIN32
     void workerLoop(std::wstring captureDeviceId, uint32_t gen);
     void setLastError(std::wstring err) {
         std::lock_guard<std::mutex> lk(errMutex_);
@@ -90,4 +103,19 @@ private:
     std::thread thread_;
     std::wstring activeName_;
     std::wstring lastError_;
+#else
+    struct SharedState;
+    static void workerLoop(std::shared_ptr<SharedState> state, std::wstring captureDeviceId, uint32_t gen);
+    void setLastError(std::wstring err);
+    void spawnWorker(const std::wstring& captureDeviceId);
+    void reapFinished();
+    void requestWorkerStop();
+
+    std::shared_ptr<SharedState> state_;
+    bool wantRunning_ = false;
+    bool restartPending_ = false;
+    std::wstring activeId_;
+    std::thread thread_;
+    std::wstring activeName_;
+#endif
 };

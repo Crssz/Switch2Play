@@ -79,12 +79,17 @@ static bool CompileShaderBlob(const std::wstring& path, const char* entry, const
                               UINT optFlag = D3DCOMPILE_OPTIMIZATION_LEVEL3) {
     size_t slash = path.find_last_of(L"\\/");
     std::wstring dir = (slash != std::wstring::npos) ? path.substr(0, slash) : L".";
+    std::wstring fileName = (slash != std::wstring::npos) ? path.substr(slash + 1) : path;
+    size_t dot = fileName.find_last_of(L'.');
+    std::wstring stemW = (dot != std::wstring::npos) ? fileName.substr(0, dot) : fileName;
     std::wstring cacheDir = dir + L"\\cache";
     CreateDirectoryW(cacheDir.c_str(), nullptr);
 
     std::wstring entryW;
     for (const char* p = entry; *p; ++p) entryW.push_back(static_cast<wchar_t>(*p));
-    std::wstring cachePath = cacheDir + L"\\" + entryW + L".cso";
+    wchar_t optBuf[16]{};
+    swprintf_s(optBuf, L"_f%X", optFlag);
+    std::wstring cachePath = cacheDir + L"\\" + stemW + L"_" + entryW + optBuf + L".cso";
 
     if (FileNewerOrEqual(cachePath, path)) {
         if (SUCCEEDED(D3DReadFileToBlob(cachePath.c_str(), &outBlob)) && outBlob && outBlob->GetBufferSize() > 0) {
@@ -295,6 +300,8 @@ void Dx11Renderer::resize(uint32_t width, uint32_t height) {
                  (tearingSupported_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
     if (SUCCEEDED(swapchain_->ResizeBuffers(0, winW_, winH_, DXGI_FORMAT_UNKNOWN, flags))) {
         createBackbufferViews();
+    } else {
+        createBackbufferViews();
     }
 }
 
@@ -403,7 +410,9 @@ bool Dx11Renderer::ensureInputResources(uint32_t w, uint32_t h, CapturePixelForm
     DXGI_FORMAT rfmt = DXGI_FORMAT_R8_UINT;
     switch (fmt) {
         case CapturePixelFormat::NV12:   rw = w; rh = h + h / 2; rfmt = DXGI_FORMAT_R8_UINT; break;
-        case CapturePixelFormat::YUY2:   rw = w / 2; rh = h;     rfmt = DXGI_FORMAT_R8G8B8A8_UINT; break;
+        case CapturePixelFormat::YUY2:
+            if (w < 2 || (w & 1u) != 0) return false;
+            rw = w / 2; rh = h; rfmt = DXGI_FORMAT_R8G8B8A8_UINT; break;
         case CapturePixelFormat::P010:   rw = w; rh = h + h / 2; rfmt = DXGI_FORMAT_R16_UINT; break;
         case CapturePixelFormat::BGRA32: rw = w; rh = h;         rfmt = DXGI_FORMAT_B8G8R8A8_UNORM; break;
         case CapturePixelFormat::BGR24:  rw = w * 3; rh = h;     rfmt = DXGI_FORMAT_R8_UINT; break;
@@ -635,8 +644,8 @@ void Dx11Renderer::runArtCnnCore(ID3D11ShaderResourceView* inSrv, float strength
     unbindCompute();
 }
 
-void Dx11Renderer::runArtCnn1x(ID3D11ShaderResourceView* inSrv, ID3D11UnorderedAccessView* outUav, float strength) {
-    if (!ensureArtCnnResources(inW_, inH_, false)) return;
+bool Dx11Renderer::runArtCnn1x(ID3D11ShaderResourceView* inSrv, ID3D11UnorderedAccessView* outUav, float strength) {
+    if (!ensureArtCnnResources(inW_, inH_, false)) return false;
     runArtCnnCore(inSrv, strength);
 
     // Pass 7A: 2x->1x SSAA resolve back to native resolution
@@ -649,6 +658,7 @@ void Dx11Renderer::runArtCnn1x(ID3D11ShaderResourceView* inSrv, ID3D11UnorderedA
     ctx_->CSSetUnorderedAccessViews(0, 1, u, nullptr);
     ctx_->Dispatch(DivUp(inW_, 16), DivUp(inH_, 16), 1);
     unbindCompute();
+    return true;
 }
 
 bool Dx11Renderer::runArtCnn2x(ID3D11ShaderResourceView* inSrv, GpuTex& out2x) {
@@ -1080,11 +1090,16 @@ void Dx11Renderer::ingestCapturedFrame(const CapturedFrame& frame, const AppSett
             ctx_->CopyResource(spatial_[currSlot_].tex.Get(), cleanIn->tex.Get());
             break;
         case AntiAliasMode::ArtCNN_SSAA:
-            runArtCnn1x(cleanIn->srv.Get(), spatial_[currSlot_].uav.Get(), settings.aiStrength);
+            if (!runArtCnn1x(cleanIn->srv.Get(), spatial_[currSlot_].uav.Get(), settings.aiStrength)) {
+                ctx_->CopyResource(spatial_[currSlot_].tex.Get(), cleanIn->tex.Get());
+            }
             break;
         case AntiAliasMode::ArtCNN_Plus_CMAA2:
-            runArtCnn1x(cleanIn->srv.Get(), cnnOut_.uav.Get(), settings.aiStrength);
-            runCmaa2(cnnOut_.srv.Get(), spatial_[currSlot_].uav.Get());
+            if (runArtCnn1x(cleanIn->srv.Get(), cnnOut_.uav.Get(), settings.aiStrength)) {
+                runCmaa2(cnnOut_.srv.Get(), spatial_[currSlot_].uav.Get());
+            } else {
+                runCmaa2(cleanIn->srv.Get(), spatial_[currSlot_].uav.Get());
+            }
             break;
         case AntiAliasMode::DirectML_ONNX: {
             uint32_t dw = 0, dh = 0;
@@ -1097,7 +1112,9 @@ void Dx11Renderer::ingestCapturedFrame(const CapturedFrame& frame, const AppSett
                 stats_.directMLActive = true;
             } else {
                 // Graceful fallback to ArtCNN SSAA if DirectML model failed / missing
-                runArtCnn1x(cleanIn->srv.Get(), spatial_[currSlot_].uav.Get(), settings.aiStrength);
+                if (!runArtCnn1x(cleanIn->srv.Get(), spatial_[currSlot_].uav.Get(), settings.aiStrength)) {
+                    ctx_->CopyResource(spatial_[currSlot_].tex.Get(), cleanIn->tex.Get());
+                }
             }
             stats_.dmlStatus = dmlAi_.statusText();
             break;
@@ -1200,7 +1217,8 @@ void Dx11Renderer::computeDstRect(const AppSettings& settings, float outRect[4],
 }
 
 bool Dx11Renderer::renderToBackbuffer(bool useInterpolated, const AppSettings& settings) {
-    if (!device_ || !ctx_ || !backbufferRtv_) return false;
+    if (!device_ || !ctx_) return false;
+    if (!backbufferRtv_ && (!swapchain_ || !createBackbufferViews())) return false;
 
     const float clearColor[4] = { 0.03f, 0.035f, 0.045f, 1.0f };
     ctx_->ClearRenderTargetView(backbufferRtv_.Get(), clearColor);

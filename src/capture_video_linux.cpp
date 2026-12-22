@@ -11,18 +11,43 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <thread>
 
 namespace {
 
 int xioctl(int fd, unsigned long request, void* arg) {
+    constexpr int kMaxEintrRetries = 64;
+    constexpr int64_t kMaxTotalMs = 2000;
+    constexpr int64_t kSlowCallMs = 500;
+    const auto start = std::chrono::steady_clock::now();
+    int retries = 0;
     int r;
-    do {
+    for (;;) {
         r = ioctl(fd, request, arg);
-    } while (r == -1 && errno == EINTR);
+        if (r != -1 || errno != EINTR) {
+            break;
+        }
+        ++retries;
+        const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        if (retries >= kMaxEintrRetries || elapsedMs >= kMaxTotalMs) {
+            LOGW("V4L2 ioctl 0x%lx aborted after %d EINTR retries (%lld ms)",
+                 request, retries, (long long)elapsedMs);
+            errno = ETIMEDOUT;
+            return -1;
+        }
+    }
+    const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    if (elapsedMs >= kSlowCallMs) {
+        LOGW("V4L2 ioctl 0x%lx was slow (%lld ms, r=%d, errno=%d)",
+             request, (long long)elapsedMs, r, errno);
+    }
     return r;
 }
 
@@ -75,21 +100,109 @@ const wchar_t* ToString(CapturePixelFormat fmt) {
     }
 }
 
-struct VideoCapture::Impl {
+struct SharedState {
     int fd = -1;
     std::vector<MappedBuffer> buffers;
-    std::thread captureThread;
     std::atomic<bool> stopRequested{false};
+    // True while the capture thread owns the fd. The thread performs all
+    // teardown (STREAMOFF/munmap/close) itself so the UI thread never blocks
+    // in a hung USB ioctl on a dead device (uninterruptible D-state freeze).
+    std::atomic<bool> workerAlive{false};
+
+    std::atomic<bool> running{false};
+    std::atomic<bool> standbyMode{false};
+    std::atomic<uint64_t> latestSeq{0};
+    std::atomic<double> measuredFps{0.0};
+    std::atomic<double> smoothedIntervalSec{1.0 / 60.0};
+    std::atomic<bool> latestHasPicture{false};
+    std::atomic<int64_t> lastSampleQpcAtomic{0};
+    std::atomic<int64_t> lastPictureQpc{0};
+
+    mutable std::mutex frameMutex;
+    CapturedFrame backFrame;
+    CaptureModeInfo activeMode{};
+    std::wstring lastError;
+
+    int64_t qpcFreq = 1;
+    int64_t lastSampleQpc = 0;
+    int64_t lastProbeQpc = 0;
+};
+
+struct VideoCapture::Impl {
+    std::shared_ptr<SharedState> state = std::make_shared<SharedState>();
+    std::thread captureThread;
 };
 
 VideoCapture::VideoCapture() : impl_(new Impl()) {
     qpcFreq_ = s2p::MonotonicTimeFreq();
+    impl_->state->qpcFreq = qpcFreq_;
 }
 
 VideoCapture::~VideoCapture() {
     stop();
+    // Bounded wait: a worker stuck in a dead-USB ioctl may take a while
+    // to exit; its teardown runs in-thread so join here is the only block.
+    auto& st = impl_->state;
+    for (int i = 0; i < 400 && st->workerAlive.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (impl_->captureThread.joinable()) {
+        if (!st->workerAlive.load(std::memory_order_acquire)) {
+            impl_->captureThread.join();
+        } else {
+            // Worker captures std::shared_ptr<SharedState> by value, never `this`,
+            // so detaching here is safe even if the process tears down.
+            LOGW("VideoCapture::~VideoCapture() timed out waiting for worker (2000 ms); detaching");
+            impl_->captureThread.detach();
+        }
+    }
     delete impl_;
     impl_ = nullptr;
+}
+
+bool VideoCapture::TryReapWorker() {
+    if (!impl_) return true;
+    auto& st = impl_->state;
+    if (impl_->captureThread.joinable() && !st->workerAlive.load(std::memory_order_acquire)) {
+        impl_->captureThread.join();
+    }
+    return !st->workerAlive.load(std::memory_order_acquire);
+}
+
+bool VideoCapture::isRunning() const {
+    return impl_ && impl_->state->running.load(std::memory_order_acquire);
+}
+
+void VideoCapture::setStandbyMode(bool standby) {
+    if (impl_) impl_->state->standbyMode.store(standby, std::memory_order_release);
+}
+
+bool VideoCapture::isStandbyMode() const {
+    return impl_ && impl_->state->standbyMode.load(std::memory_order_acquire);
+}
+
+uint64_t VideoCapture::latestSequence() const {
+    return impl_ ? impl_->state->latestSeq.load(std::memory_order_acquire) : 0;
+}
+
+double VideoCapture::measuredFps() const {
+    return impl_ ? impl_->state->measuredFps.load(std::memory_order_relaxed) : 0.0;
+}
+
+double VideoCapture::smoothedIntervalSec() const {
+    return impl_ ? impl_->state->smoothedIntervalSec.load(std::memory_order_relaxed) : (1.0 / 60.0);
+}
+
+bool VideoCapture::latestFrameHasPicture() const {
+    return impl_ && impl_->state->latestHasPicture.load(std::memory_order_acquire);
+}
+
+int64_t VideoCapture::lastSampleQpc() const {
+    return impl_ ? impl_->state->lastSampleQpcAtomic.load(std::memory_order_acquire) : 0;
+}
+
+int64_t VideoCapture::lastPictureQpc() const {
+    return impl_ ? impl_->state->lastPictureQpc.load(std::memory_order_acquire) : 0;
 }
 
 std::vector<CaptureDeviceInfo> VideoCapture::enumerateDevices() {
@@ -122,15 +235,19 @@ std::vector<CaptureModeInfo> VideoCapture::enumerateModes(const std::wstring& sy
     int fd = open(devPath.c_str(), O_RDWR | O_NONBLOCK);
     if (fd < 0) return modes;
 
+    constexpr uint32_t kMaxEnumFmts = 128;
+    constexpr uint32_t kMaxEnumSizes = 256;
+    constexpr uint32_t kMaxEnumIntervals = 256;
+
     v4l2_fmtdesc fdesc{};
     fdesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    for (fdesc.index = 0; xioctl(fd, VIDIOC_ENUM_FMT, &fdesc) == 0; ++fdesc.index) {
+    for (fdesc.index = 0; fdesc.index < kMaxEnumFmts && xioctl(fd, VIDIOC_ENUM_FMT, &fdesc) == 0; ++fdesc.index) {
         CapturePixelFormat fmt = V4l2ToFormat(fdesc.pixelformat);
         if (fmt == CapturePixelFormat::Unknown) continue;
 
         v4l2_frmsizeenum fsize{};
         fsize.pixel_format = fdesc.pixelformat;
-        for (fsize.index = 0; xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fsize) == 0; ++fsize.index) {
+        for (fsize.index = 0; fsize.index < kMaxEnumSizes && xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fsize) == 0; ++fsize.index) {
             if (fsize.type != V4L2_FRMSIZE_TYPE_DISCRETE) continue;
             uint32_t w = fsize.discrete.width;
             uint32_t h = fsize.discrete.height;
@@ -141,7 +258,7 @@ std::vector<CaptureModeInfo> VideoCapture::enumerateModes(const std::wstring& sy
             fival.width = w;
             fival.height = h;
             bool anyInterval = false;
-            for (fival.index = 0; xioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &fival) == 0; ++fival.index) {
+            for (fival.index = 0; fival.index < kMaxEnumIntervals && xioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &fival) == 0; ++fival.index) {
                 if (fival.type != V4L2_FRMIVAL_TYPE_DISCRETE) continue;
                 anyInterval = true;
                 uint32_t fpsNum = fival.discrete.denominator;
@@ -251,16 +368,23 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
     uint32_t pureBlack = 0;
     uint32_t total = 0;
 
+    const uint64_t absPitch = static_cast<uint64_t>(
+        pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
     auto rowPtr = [&](uint32_t row) -> const uint8_t* {
+        size_t off = static_cast<size_t>(row) * static_cast<size_t>(absPitch);
+        if (dataSize > 0 && off >= dataSize) return nullptr;
         if (pitch >= 0) {
-            size_t off = static_cast<size_t>(row) * static_cast<size_t>(pitch);
-            if (dataSize > 0 && off >= dataSize) return nullptr;
             return data + off;
         } else {
             return data + static_cast<ptrdiff_t>(row) * static_cast<ptrdiff_t>(pitch);
         }
     };
-    const uint32_t absPitch = static_cast<uint32_t>(pitch < 0 ? -pitch : pitch);
+    auto inRowBounds = [&](uint32_t row, uint32_t endByte) -> bool {
+        if (endByte >= absPitch) return false;
+        if (dataSize == 0) return true;
+        size_t off = static_cast<size_t>(row) * static_cast<size_t>(absPitch);
+        return off < dataSize && static_cast<size_t>(endByte) < (dataSize - off);
+    };
 
     for (int j = 0; j < gy; ++j) {
         uint32_t y = static_cast<uint32_t>(((j + 0.5) * 0.98 + 0.01 * gy) * height / gy);
@@ -268,9 +392,10 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
         const uint8_t* yRow = rowPtr(y);
         if (!yRow) continue;
 
+        const uint32_t uvRowIdx = height + y / 2;
         const uint8_t* uvRow = nullptr;
         if (fmt == CapturePixelFormat::NV12 || fmt == CapturePixelFormat::P010) {
-            uvRow = rowPtr(height + y / 2);
+            uvRow = rowPtr(uvRowIdx);
             if (!uvRow) continue;
         }
 
@@ -282,7 +407,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
             switch (fmt) {
                 case CapturePixelFormat::NV12: {
                     uint32_t uvX = x & ~1u;
-                    if (x >= absPitch || uvX + 1 >= absPitch) continue;
+                    if (!inRowBounds(y, x) || !inRowBounds(uvRowIdx, uvX + 1)) continue;
                     Y = yRow[x];
                     U = uvRow[uvX];
                     V = uvRow[uvX + 1];
@@ -290,7 +415,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
                 }
                 case CapturePixelFormat::YUY2: {
                     uint32_t off = (x & ~1u) * 2;
-                    if (off + 3 >= absPitch) continue;
+                    if (!inRowBounds(y, off + 3)) continue;
                     Y = yRow[off + ((x & 1u) ? 2 : 0)];
                     U = yRow[off + 1];
                     V = yRow[off + 3];
@@ -299,7 +424,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
                 case CapturePixelFormat::P010: {
                     uint32_t yOff = x * 2;
                     uint32_t uvOff = (x & ~1u) * 2;
-                    if (yOff + 1 >= absPitch || uvOff + 3 >= absPitch) continue;
+                    if (!inRowBounds(y, yOff + 1) || !inRowBounds(uvRowIdx, uvOff + 3)) continue;
                     Y = yRow[yOff + 1];
                     U = uvRow[uvOff + 1];
                     V = uvRow[uvOff + 3];
@@ -307,7 +432,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
                 }
                 case CapturePixelFormat::BGRA32: {
                     uint32_t off = x * 4;
-                    if (off + 2 >= absPitch) continue;
+                    if (!inRowBounds(y, off + 2)) continue;
                     int B = yRow[off];
                     int G = yRow[off + 1];
                     int R = yRow[off + 2];
@@ -318,7 +443,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
                 }
                 case CapturePixelFormat::BGR24: {
                     uint32_t off = x * 3;
-                    if (off + 2 >= absPitch) continue;
+                    if (!inRowBounds(y, off + 2)) continue;
                     int B = yRow[off];
                     int G = yRow[off + 1];
                     int R = yRow[off + 2];
@@ -377,17 +502,51 @@ SignalMetrics VideoCapture::analyzeFrame(const CapturedFrame& frame) {
 bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo& mode) {
     stop();
 
-    {
-        std::lock_guard<std::mutex> lk(frameMutex_);
-        lastError_.clear();
-        activeMode_ = mode;
+    std::shared_ptr<SharedState> st = impl_->state;
+    auto setLastError = [&](std::wstring err) {
+        std::lock_guard<std::mutex> lk(st->frameMutex);
+        st->lastError = std::move(err);
+    };
+
+    // A previous worker stuck in a dead-USB ioctl still owns the fd; starting
+    // a second worker would double-open a wedged device and leak threads.
+    // Fail fast (the reconnect loop retries) instead of blocking the UI.
+    // Check BEFORE overwriting activeMode so we never corrupt the live mode.
+    if (st->workerAlive.load(std::memory_order_acquire)) {
+        const wchar_t* msg = L"Previous capture worker is still stopping, retrying";
+        setLastError(msg);
+        LOGW("%s", s2p::WideToUtf8(msg).c_str());
+        return false;
     }
+
+    {
+        std::lock_guard<std::mutex> lk(st->frameMutex);
+        st->lastError.clear();
+        st->activeMode = mode;
+    }
+
+    // Pre-thread failure cleanup: nothing streamed yet, so munmap+close
+    // cannot hang in a driver ioctl. Never call stop() here: it is for
+    // worker-owned teardown only.
+    auto cleanupPreThread = [&]() {
+        for (auto& b : st->buffers) {
+            if (b.start && b.start != MAP_FAILED) {
+                munmap(b.start, b.length);
+            }
+        }
+        st->buffers.clear();
+        if (st->fd >= 0) {
+            close(st->fd);
+            st->fd = -1;
+        }
+    };
 
     std::string devPath = s2p::WideToUtf8(symbolicLink);
     int fd = open(devPath.c_str(), O_RDWR | O_NONBLOCK);
     if (fd < 0) {
-        lastError_ = L"Could not open V4L2 capture device (check permissions or if busy)";
-        LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
+        const wchar_t* msg = L"Could not open V4L2 capture device (check permissions or if busy)";
+        setLastError(msg);
+        LOGE("%s", s2p::WideToUtf8(msg).c_str());
         return false;
     }
 
@@ -410,8 +569,9 @@ bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo
     fmt.fmt.pix.pixelformat = pixfmt;
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
     if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
-        lastError_ = L"VIDIOC_S_FMT failed for requested capture mode";
-        LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
+        const wchar_t* msg = L"VIDIOC_S_FMT failed for requested capture mode";
+        setLastError(msg);
+        LOGE("%s", s2p::WideToUtf8(msg).c_str());
         close(fd);
         return false;
     }
@@ -424,26 +584,30 @@ bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo
         xioctl(fd, VIDIOC_S_PARM, &parm);
     }
 
+    uint32_t actualW = fmt.fmt.pix.width;
+    uint32_t actualH = fmt.fmt.pix.height;
+    CapturePixelFormat actualCapFmt = mode.format;
     {
-        std::lock_guard<std::mutex> lk(frameMutex_);
-        activeMode_.width = fmt.fmt.pix.width;
-        activeMode_.height = fmt.fmt.pix.height;
-        CapturePixelFormat actualFmt = V4l2ToFormat(fmt.fmt.pix.pixelformat);
-        if (actualFmt != CapturePixelFormat::Unknown) {
-            activeMode_.format = actualFmt;
+        std::lock_guard<std::mutex> lk(st->frameMutex);
+        st->activeMode.width = actualW;
+        st->activeMode.height = actualH;
+        CapturePixelFormat parsedFmt = V4l2ToFormat(fmt.fmt.pix.pixelformat);
+        if (parsedFmt != CapturePixelFormat::Unknown) {
+            st->activeMode.format = parsedFmt;
         }
-        activeMode_.v4l2PixelFormat = fmt.fmt.pix.pixelformat;
+        actualCapFmt = st->activeMode.format;
+        st->activeMode.v4l2PixelFormat = fmt.fmt.pix.pixelformat;
     }
 
     uint32_t stride = fmt.fmt.pix.bytesperline;
     if (stride == 0) {
-        switch (activeMode_.format) {
-            case CapturePixelFormat::NV12:   stride = activeMode_.width; break;
-            case CapturePixelFormat::YUY2:   stride = activeMode_.width * 2; break;
-            case CapturePixelFormat::P010:   stride = activeMode_.width * 2; break;
-            case CapturePixelFormat::BGRA32: stride = activeMode_.width * 4; break;
-            case CapturePixelFormat::BGR24:  stride = activeMode_.width * 3; break;
-            default: stride = activeMode_.width; break;
+        switch (actualCapFmt) {
+            case CapturePixelFormat::NV12:   stride = actualW; break;
+            case CapturePixelFormat::YUY2:   stride = actualW * 2; break;
+            case CapturePixelFormat::P010:   stride = actualW * 2; break;
+            case CapturePixelFormat::BGRA32: stride = actualW * 4; break;
+            case CapturePixelFormat::BGR24:  stride = actualW * 3; break;
+            default: stride = actualW; break;
         }
     }
 
@@ -452,206 +616,255 @@ bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
     if (xioctl(fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
-        lastError_ = L"VIDIOC_REQBUFS failed";
-        LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
+        const wchar_t* msg = L"VIDIOC_REQBUFS failed";
+        setLastError(msg);
+        LOGE("%s", s2p::WideToUtf8(msg).c_str());
         close(fd);
         return false;
     }
 
-    impl_->fd = fd;
-    impl_->buffers.resize(req.count);
+    st->fd = fd;
+    st->buffers.resize(req.count);
     for (uint32_t i = 0; i < req.count; ++i) {
         v4l2_buffer buf{};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
         buf.index = i;
         if (xioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
-            lastError_ = L"VIDIOC_QUERYBUF failed";
-            LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
-            stop();
+            const wchar_t* msg = L"VIDIOC_QUERYBUF failed";
+            setLastError(msg);
+            LOGE("%s", s2p::WideToUtf8(msg).c_str());
+            cleanupPreThread();
             return false;
         }
         void* mapped = mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
         if (mapped == MAP_FAILED) {
-            lastError_ = L"mmap failed on V4L2 buffer";
-            LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
-            stop();
+            const wchar_t* msg = L"mmap failed on V4L2 buffer";
+            setLastError(msg);
+            LOGE("%s", s2p::WideToUtf8(msg).c_str());
+            cleanupPreThread();
             return false;
         }
-        impl_->buffers[i].start = mapped;
-        impl_->buffers[i].length = buf.length;
+        st->buffers[i].start = mapped;
+        st->buffers[i].length = buf.length;
 
         if (xioctl(fd, VIDIOC_QBUF, &buf) < 0) {
-            lastError_ = L"VIDIOC_QBUF failed";
-            LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
-            stop();
+            const wchar_t* msg = L"VIDIOC_QBUF failed";
+            setLastError(msg);
+            LOGE("%s", s2p::WideToUtf8(msg).c_str());
+            cleanupPreThread();
             return false;
         }
     }
 
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
-        lastError_ = L"VIDIOC_STREAMON failed";
-        LOGE("%s", s2p::WideToUtf8(lastError_).c_str());
-        stop();
+        const wchar_t* msg = L"VIDIOC_STREAMON failed";
+        setLastError(msg);
+        LOGE("%s", s2p::WideToUtf8(msg).c_str());
+        cleanupPreThread();
         return false;
     }
 
-    latestSeq_.store(0, std::memory_order_release);
-    measuredFps_.store(0.0, std::memory_order_relaxed);
-    smoothedIntervalSec_.store(1.0 / std::max(mode.fps(), 1.0), std::memory_order_relaxed);
-    latestHasPicture_.store(false, std::memory_order_release);
-    lastSampleQpcAtomic_.store(0, std::memory_order_release);
-    lastPictureQpc_.store(0, std::memory_order_release);
-    lastSampleQpc_ = 0;
-    lastProbeQpc_ = 0;
-    running_.store(true, std::memory_order_release);
-    impl_->stopRequested.store(false, std::memory_order_release);
+    st->latestSeq.store(0, std::memory_order_release);
+    st->measuredFps.store(0.0, std::memory_order_relaxed);
+    st->smoothedIntervalSec.store(1.0 / std::max(mode.fps(), 1.0), std::memory_order_relaxed);
+    st->latestHasPicture.store(false, std::memory_order_release);
+    st->lastSampleQpcAtomic.store(0, std::memory_order_release);
+    st->lastPictureQpc.store(0, std::memory_order_release);
+    st->lastSampleQpc = 0;
+    st->lastProbeQpc = 0;
+    st->running.store(true, std::memory_order_release);
+    st->stopRequested.store(false, std::memory_order_release);
+    st->workerAlive.store(true, std::memory_order_release);
 
-    impl_->captureThread = std::thread([this, stride]() {
-        uint32_t w = activeMode_.width;
-        uint32_t h = activeMode_.height;
-        CapturePixelFormat fmt = activeMode_.format;
-
-        uint32_t expectedBytes = 0;
-        switch (fmt) {
+    impl_->captureThread = std::thread([st, stride, w = actualW, h = actualH, capFmt = actualCapFmt]() {
+        size_t expectedBytes = 0;
+        switch (capFmt) {
             case CapturePixelFormat::NV12:
             case CapturePixelFormat::P010:
-                expectedBytes = stride * (h + h / 2);
+                expectedBytes = static_cast<size_t>(stride) * (static_cast<size_t>(h) + h / 2);
                 break;
             default:
-                expectedBytes = stride * h;
+                expectedBytes = static_cast<size_t>(stride) * h;
                 break;
         }
 
-        while (!impl_->stopRequested.load(std::memory_order_acquire)) {
+        int consecutiveEagain = 0;
+        constexpr int kMaxConsecutiveEagain = 500;
+        while (!st->stopRequested.load(std::memory_order_acquire)) {
             pollfd pfd{};
-            pfd.fd = impl_->fd;
+            pfd.fd = st->fd;
             pfd.events = POLLIN;
             int pr = poll(&pfd, 1, 50);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
-            if (pr == 0 || !(pfd.revents & POLLIN)) continue;
+            if (pr == 0) continue;
+            // Dead/disconnected device surfaces as ERR/HUP/NVAL, never POLLIN.
+            // Bail out so reconnect logic (and its error popup) can run
+            // instead of spinning silently on a dead fd.
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+            if (!(pfd.revents & POLLIN)) continue;
 
             v4l2_buffer buf{};
             buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             buf.memory = V4L2_MEMORY_MMAP;
-            if (xioctl(impl_->fd, VIDIOC_DQBUF, &buf) < 0) {
-                if (errno == EAGAIN) continue;
+            if (xioctl(st->fd, VIDIOC_DQBUF, &buf) < 0) {
+                if (errno == EAGAIN) {
+                    if (++consecutiveEagain >= kMaxConsecutiveEagain) {
+                        LOGE("VIDIOC_DQBUF returned EAGAIN %d times consecutively after POLLIN; aborting capture loop",
+                             consecutiveEagain);
+                        break;
+                    }
+                    continue;
+                }
                 break;
             }
+            consecutiveEagain = 0;
 
-            if (buf.index < impl_->buffers.size() && buf.bytesused > 0) {
+            if (buf.index < st->buffers.size() && buf.bytesused > 0) {
                 int64_t now = s2p::MonotonicTimeNow();
-                lastSampleQpcAtomic_.store(now, std::memory_order_release);
-                if (lastSampleQpc_ != 0) {
-                    double dt = static_cast<double>(now - lastSampleQpc_) / static_cast<double>(qpcFreq_);
+                st->lastSampleQpcAtomic.store(now, std::memory_order_release);
+                if (st->lastSampleQpc != 0) {
+                    double dt = static_cast<double>(now - st->lastSampleQpc) / static_cast<double>(st->qpcFreq);
                     if (dt > 0.001 && dt < 0.5) {
-                        double prev = smoothedIntervalSec_.load(std::memory_order_relaxed);
+                        double prev = st->smoothedIntervalSec.load(std::memory_order_relaxed);
                         double sm = prev * 0.9 + dt * 0.1;
-                        smoothedIntervalSec_.store(sm, std::memory_order_relaxed);
-                        measuredFps_.store(1.0 / sm, std::memory_order_relaxed);
+                        st->smoothedIntervalSec.store(sm, std::memory_order_relaxed);
+                        st->measuredFps.store(1.0 / sm, std::memory_order_relaxed);
                     }
                 }
-                lastSampleQpc_ = now;
+                st->lastSampleQpc = now;
 
-                const bool standby = standbyMode_.load(std::memory_order_acquire);
+                const bool standby = st->standbyMode.load(std::memory_order_acquire);
                 if (standby) {
-                    double sinceProbe = (lastProbeQpc_ == 0)
+                    double sinceProbe = (st->lastProbeQpc == 0)
                         ? 1.0
-                        : static_cast<double>(now - lastProbeQpc_) / static_cast<double>(qpcFreq_);
+                        : static_cast<double>(now - st->lastProbeQpc) / static_cast<double>(st->qpcFreq);
                     if (sinceProbe < 0.20) {
-                        xioctl(impl_->fd, VIDIOC_QBUF, &buf);
+                        if (xioctl(st->fd, VIDIOC_QBUF, &buf) < 0) {
+                            break;
+                        }
                         continue;
                     }
-                    lastProbeQpc_ = now;
+                    st->lastProbeQpc = now;
                 }
 
-                const uint8_t* src = static_cast<const uint8_t*>(impl_->buffers[buf.index].start);
-                size_t len = std::min<size_t>(buf.bytesused, impl_->buffers[buf.index].length);
-                SignalMetrics sm = analyzeFrame(src, len, w, h, static_cast<int32_t>(stride), fmt);
-                latestHasPicture_.store(sm.hasPicture, std::memory_order_release);
+                const uint8_t* src = static_cast<const uint8_t*>(st->buffers[buf.index].start);
+                size_t len = std::min<size_t>(buf.bytesused, st->buffers[buf.index].length);
+                SignalMetrics sm = VideoCapture::analyzeFrame(src, len, w, h, static_cast<int32_t>(stride), capFmt);
+                st->latestHasPicture.store(sm.hasPicture, std::memory_order_release);
                 if (sm.hasPicture) {
-                    lastPictureQpc_.store(now, std::memory_order_release);
+                    st->lastPictureQpc.store(now, std::memory_order_release);
                 }
 
                 if (!standby || sm.hasPicture) {
                     size_t copyBytes = std::min<size_t>(len, expectedBytes);
-                    std::lock_guard<std::mutex> lk(frameMutex_);
-                    backFrame_.sequence = latestSeq_.load(std::memory_order_relaxed) + 1;
-                    backFrame_.qpcTimestamp = now;
-                    backFrame_.width = w;
-                    backFrame_.height = h;
-                    backFrame_.stride = stride;
-                    backFrame_.format = fmt;
-                    backFrame_.hasPicture = sm.hasPicture;
-                    backFrame_.data.resize(copyBytes);
-                    std::memcpy(backFrame_.data.data(), src, copyBytes);
-                    latestSeq_.store(backFrame_.sequence, std::memory_order_release);
+                    std::lock_guard<std::mutex> lk(st->frameMutex);
+                    st->backFrame.sequence = st->latestSeq.load(std::memory_order_relaxed) + 1;
+                    st->backFrame.qpcTimestamp = now;
+                    st->backFrame.width = w;
+                    st->backFrame.height = h;
+                    st->backFrame.stride = stride;
+                    st->backFrame.format = capFmt;
+                    st->backFrame.hasPicture = sm.hasPicture;
+                    st->backFrame.data.resize(copyBytes);
+                    std::memcpy(st->backFrame.data.data(), src, copyBytes);
+                    st->latestSeq.store(st->backFrame.sequence, std::memory_order_release);
                 }
             }
 
-            if (xioctl(impl_->fd, VIDIOC_QBUF, &buf) < 0) {
+            if (xioctl(st->fd, VIDIOC_QBUF, &buf) < 0) {
                 break;
             }
         }
-        LOGW("capture thread exited (%ux%u %s)", activeMode_.width, activeMode_.height,
-             s2p::WideToUtf8(ToString(activeMode_.format)).c_str());
-        running_.store(false, std::memory_order_release);
+        // Thread-owned teardown: STREAMOFF on a wedged USB device can hang
+        // in uninterruptible sleep, so it must never run on the UI thread.
+        // Best-effort here; close() releases the device either way.
+        if (st->fd >= 0) {
+            v4l2_buf_type streamType = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            xioctl(st->fd, VIDIOC_STREAMOFF, &streamType);
+            for (auto& b : st->buffers) {
+                if (b.start && b.start != MAP_FAILED) {
+                    munmap(b.start, b.length);
+                }
+            }
+            st->buffers.clear();
+            close(st->fd);
+            st->fd = -1;
+        }
+        LOGW("capture thread exited (%ux%u %s)", w, h,
+             s2p::WideToUtf8(ToString(capFmt)).c_str());
+        st->running.store(false, std::memory_order_release);
+        // Last state update: stop()/start()/dtor only join after this store.
+        st->workerAlive.store(false, std::memory_order_release);
     });
 
     return true;
 }
 
 void VideoCapture::stop() {
-    running_.store(false, std::memory_order_release);
     if (!impl_) return;
-
-    impl_->stopRequested.store(true, std::memory_order_release);
-    if (impl_->captureThread.joinable()) {
-        impl_->captureThread.join();
+    auto& st = impl_->state;
+    st->running.store(false, std::memory_order_release);
+    st->latestHasPicture.store(false, std::memory_order_release);
+    st->lastSampleQpcAtomic.store(0, std::memory_order_release);
+    st->lastPictureQpc.store(0, std::memory_order_release);
+    st->stopRequested.store(true, std::memory_order_release);
+    // Bounded wait: never block the UI thread on a worker stuck in a dead
+    // USB ioctl. A live worker keeps owning the fd and tears it down itself;
+    // the next start()/stop() reaps it once it exits.
+    for (int i = 0; i < 100 && st->workerAlive.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    if (impl_->fd >= 0) {
-        v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        xioctl(impl_->fd, VIDIOC_STREAMOFF, &type);
-        for (auto& b : impl_->buffers) {
+    TryReapWorker();
+    if (st->workerAlive.load(std::memory_order_acquire)) {
+        LOGW("VideoCapture::stop() timed out waiting for worker (500 ms); worker still exiting");
+    } else if (st->fd >= 0) {
+        // No worker ever owned this fd (start() failed before spawning the
+        // thread): nothing ever streamed, so close() cannot hang.
+        for (auto& b : st->buffers) {
             if (b.start && b.start != MAP_FAILED) {
                 munmap(b.start, b.length);
             }
         }
-        impl_->buffers.clear();
-        close(impl_->fd);
-        impl_->fd = -1;
+        st->buffers.clear();
+        close(st->fd);
+        st->fd = -1;
     }
 }
 
 bool VideoCapture::acquireLatestFrame(uint64_t lastSeq, CapturedFrame& outFrame) {
-    if (latestSeq_.load(std::memory_order_acquire) <= lastSeq) {
+    if (!impl_) return false;
+    auto& st = impl_->state;
+    if (st->latestSeq.load(std::memory_order_acquire) <= lastSeq) {
         return false;
     }
-    std::lock_guard<std::mutex> lk(frameMutex_);
-    if (backFrame_.sequence <= lastSeq || backFrame_.data.empty()) {
+    std::lock_guard<std::mutex> lk(st->frameMutex);
+    if (st->backFrame.sequence <= lastSeq || st->backFrame.data.empty()) {
         return false;
     }
-    outFrame.sequence = backFrame_.sequence;
-    outFrame.qpcTimestamp = backFrame_.qpcTimestamp;
-    outFrame.width = backFrame_.width;
-    outFrame.height = backFrame_.height;
-    outFrame.stride = backFrame_.stride;
-    outFrame.format = backFrame_.format;
-    outFrame.hasPicture = backFrame_.hasPicture;
-    outFrame.data.swap(backFrame_.data);
+    outFrame.sequence = st->backFrame.sequence;
+    outFrame.qpcTimestamp = st->backFrame.qpcTimestamp;
+    outFrame.width = st->backFrame.width;
+    outFrame.height = st->backFrame.height;
+    outFrame.stride = st->backFrame.stride;
+    outFrame.format = st->backFrame.format;
+    outFrame.hasPicture = st->backFrame.hasPicture;
+    outFrame.data = st->backFrame.data;
     return true;
 }
 
 CaptureModeInfo VideoCapture::activeMode() const {
-    std::lock_guard<std::mutex> lk(frameMutex_);
-    return activeMode_;
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lk(impl_->state->frameMutex);
+    return impl_->state->activeMode;
 }
 
 std::wstring VideoCapture::lastError() const {
-    std::lock_guard<std::mutex> lk(frameMutex_);
-    return lastError_;
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lk(impl_->state->frameMutex);
+    return impl_->state->lastError;
 }

@@ -76,16 +76,20 @@ void cs_nchw_to_tex(uint3 dtid : SV_DispatchThreadID) {
     float3 outRgb = origRgb;
 
     if (gResolve1x != 0u && gScale >= 2u) {
-        // 2x -> 1x SSAA resolve (average the 2x2 neural sub-pixels per output pixel)
+        // NxN -> 1x SSAA resolve (average the gScale x gScale neural sub-pixels per output pixel)
         uint bx = dtid.x * gScale;
         uint by = dtid.y * gScale;
         uint mx = gModelOutSize.x - 1u;
         uint my = gModelOutSize.y - 1u;
-        float3 s00 = ReadModelPixel(min(bx, mx),     min(by, my),     plane);
-        float3 s10 = ReadModelPixel(min(bx + 1u, mx),min(by, my),     plane);
-        float3 s01 = ReadModelPixel(min(bx, mx),     min(by + 1u, my),plane);
-        float3 s11 = ReadModelPixel(min(bx + 1u, mx),min(by + 1u, my),plane);
-        float3 avg = 0.25 * (s00 + s10 + s01 + s11);
+        float3 sum = float3(0.0, 0.0, 0.0);
+        for (uint dy = 0u; dy < gScale; ++dy) {
+            uint sy = min(by + dy, my);
+            for (uint dx = 0u; dx < gScale; ++dx) {
+                uint sx = min(bx + dx, mx);
+                sum += ReadModelPixel(sx, sy, plane);
+            }
+        }
+        float3 avg = sum / float(gScale * gScale);
 
         if (gChannels == 1u) {
             float3 ycc = RgbToYCbCr(origRgb);

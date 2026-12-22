@@ -53,6 +53,10 @@ enum WidgetIds : int {
     W_LOSS_DELAY = 703,
     W_START_TRAY = 704,
     W_START_WIN = 705,
+
+    W_FATAL_RETRY = 800,
+    W_FATAL_DISMISS = 801,
+    W_RESET_USB = 802,
 };
 
 template <typename R>
@@ -247,6 +251,22 @@ bool OverlayUI::onMouseDown(float x, float y, AppSettings& settings, UiAction& o
     mouseX_ = x;
     mouseY_ = y;
 
+    // Fatal-error modal sits on top and swallows all clicks.
+    if (hasFatalError()) {
+        for (const auto& w : widgets_) {
+            if (!PtInRectF(w.rect, x, y)) continue;
+            if (w.id == W_FATAL_RETRY) {
+                outAction.retryCapture = true;
+                return true;
+            }
+            if (w.id == W_FATAL_DISMISS) {
+                outAction.dismissFatal = true;
+                return true;
+            }
+        }
+        return true;
+    }
+
     for (const auto& w : widgets_) {
         if (!PtInRectF(w.rect, x, y)) continue;
 
@@ -345,6 +365,9 @@ bool OverlayUI::onMouseDown(float x, float y, AppSettings& settings, UiAction& o
             case W_REFRESH_DEV:
                 outAction.refreshDevices = true;
                 return true;
+            case W_RESET_USB:
+                outAction.resetUsb = true;
+                return true;
             case W_DEVICE_CYCLE:
                 if (cachedDeviceCount_ > 1) {
                     outAction.videoDeviceChanged = true;
@@ -440,7 +463,8 @@ const uint8_t* OverlayUI::renderToBuffer(uint32_t winW, uint32_t winH, float dpi
 
     const bool anyVisible = settings.showPerfHud ||
                             (settings.splitCompare && stats.hasSignal) ||
-                            showQuickHint || menuOpen_ || !stats.hasSignal;
+                            showQuickHint || menuOpen_ || !stats.hasSignal ||
+                            hasFatalError();
     if (!anyVisible) {
         return nullptr;
     }
@@ -788,6 +812,7 @@ const uint8_t* OverlayUI::renderToBuffer(uint32_t winW, uint32_t winH, float dpi
                                  ? modes[activeModeIdx].label : L"Auto";
         if (modeLabel.size() > 26) modeLabel = modeLabel.substr(0, 25) + L"…";
         rowButton(W_MODE_CYCLE, L"Capture Mode", modeLabel);
+        rowButton(W_RESET_USB, L"Reset USB Link", L"Fix wedged card");
         rowButton(W_COLOR_RANGE, L"HDMI Color Range", ToString(settings.colorRange));
         rowButton(W_HDR_TONEMAP, L"P010 HDR Tone-Map", settings.hdrTonemap ? L"ON (ACES)" : L"OFF", settings.hdrTonemap);
 
@@ -819,6 +844,39 @@ const uint8_t* OverlayUI::renderToBuffer(uint32_t winW, uint32_t winH, float dpi
                      : L"Tab: Menu  •  G: 2x FG  •  A: AI AA  •  M: Mute  •  F11: Fullscreen",
                  RectF{x0, panel.bottom - 26.0f * S, x1, panel.bottom - 6.0f * S},
                  fontSmall_, colMuted, Align::Center);
+    }
+
+    // 6. Fatal capture-error modal (drawn last = on top).
+    if (hasFatalError()) {
+        const ColorF colRed{0.85f, 0.30f, 0.28f, 1.0f};
+        const ColorF colRedBg{0.30f, 0.10f, 0.10f, 0.96f};
+        float cw = std::min(W - 60.0f * S, 600.0f * S);
+        float ch = 210.0f * S;
+        RectF card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
+        drawRoundedCard(card, 14.0f * S, colRedBg, colRed, 1.6f);
+
+        float y = card.top + 20.0f * S;
+        drawText(L"⚠ Capture device error",
+                 RectF{card.left + 24 * S, y, card.right - 24 * S, y + 32 * S},
+                 fontTitle_, colRed, Align::Center);
+        y += 40.0f * S;
+        drawText(fatalError_,
+                 RectF{card.left + 24 * S, y, card.right - 24 * S, y + 56 * S},
+                 fontBody_, colText, Align::Center);
+        y += 64.0f * S;
+
+        float gap = 12.0f * S;
+        float bw = (cw - 48 * S - gap) * 0.5f;
+        RectF rRetry{card.left + 24 * S, y, card.left + 24 * S + bw, y + 40 * S};
+        RectF rDis{rRetry.right + gap, y, card.right - 24 * S, y + 40 * S};
+        widgets_.push_back({ W_FATAL_RETRY, WidgetKind::ActionButton, rRetry });
+        widgets_.push_back({ W_FATAL_DISMISS, WidgetKind::ActionButton, rDis });
+        drawRoundedCard(rRetry, 9.0f * S,
+                        hoveredWidgetId_ == W_FATAL_RETRY ? colCardHov : colAccentBg, colAccent, 1.2f);
+        drawText(L"Retry", rRetry, fontSection_, colText, Align::Center);
+        drawRoundedCard(rDis, 9.0f * S,
+                        hoveredWidgetId_ == W_FATAL_DISMISS ? colCardHov : colGlass, colBorder);
+        drawText(L"Dismiss", rDis, fontSmall_, colText, Align::Center);
     }
 
     cairo_surface_flush(surface_);

@@ -52,6 +52,9 @@ enum WidgetIds : int {
     W_LOSS_DELAY = 703,
     W_START_TRAY = 704,
     W_START_WIN = 705,
+
+    W_FATAL_RETRY = 800,
+    W_FATAL_DISMISS = 801,
 };
 
 static bool PtInRectF(const D2D1_RECT_F& r, float x, float y) {
@@ -232,6 +235,22 @@ bool OverlayUI::onMouseMove(float x, float y, bool leftDown, AppSettings& settin
 bool OverlayUI::onMouseDown(float x, float y, AppSettings& settings, UiAction& outAction) {
     mouseX_ = x;
     mouseY_ = y;
+
+    // Fatal-error modal sits on top and swallows all clicks.
+    if (hasFatalError()) {
+        for (const auto& w : widgets_) {
+            if (!PtInRectF(w.rect, x, y)) continue;
+            if (w.id == W_FATAL_RETRY) {
+                outAction.retryCapture = true;
+                return true;
+            }
+            if (w.id == W_FATAL_DISMISS) {
+                outAction.dismissFatal = true;
+                return true;
+            }
+        }
+        return true;
+    }
 
     for (const auto& w : widgets_) {
         if (!PtInRectF(w.rect, x, y)) continue;
@@ -802,5 +821,41 @@ void OverlayUI::render(ID3D11Texture2D* backbuffer,
                  fmtSmall_.Get(), colMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
-    d2dCtx_->EndDraw();
+    // Fatal capture-error modal (drawn last = on top).
+    if (hasFatalError()) {
+        const D2D1_COLOR_F colRed = RGBA(0.85f, 0.30f, 0.28f, 1.0f);
+        const D2D1_COLOR_F colRedBg = RGBA(0.30f, 0.10f, 0.10f, 0.96f);
+        float cw = std::min(W - 60.0f * S, 600.0f * S);
+        float ch = 210.0f * S;
+        D2D1_RECT_F card = D2D1::RectF((W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f);
+        drawRoundedCard(card, 14.0f * S, colRedBg, colRed, 1.6f);
+
+        float y = card.top + 20.0f * S;
+        drawText(L"Capture device error",
+                 D2D1::RectF(card.left + 24 * S, y, card.right - 24 * S, y + 32 * S),
+                 fmtTitle_.Get(), colRed, DWRITE_TEXT_ALIGNMENT_CENTER);
+        y += 40.0f * S;
+        drawText(fatalError_,
+                 D2D1::RectF(card.left + 24 * S, y, card.right - 24 * S, y + 56 * S),
+                 fmtBody_.Get(), colText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        y += 64.0f * S;
+
+        float gap = 12.0f * S;
+        float bw = (cw - 48 * S - gap) * 0.5f;
+        D2D1_RECT_F rRetry = D2D1::RectF(card.left + 24 * S, y, card.left + 24 * S + bw, y + 40 * S);
+        D2D1_RECT_F rDis = D2D1::RectF(rRetry.right + gap, y, card.right - 24 * S, y + 40 * S);
+        widgets_.push_back({ W_FATAL_RETRY, WidgetKind::ActionButton, rRetry });
+        widgets_.push_back({ W_FATAL_DISMISS, WidgetKind::ActionButton, rDis });
+        drawRoundedCard(rRetry, 9.0f * S,
+                        hoveredWidgetId_ == W_FATAL_RETRY ? colCardHov : colAccentBg, colAccent, 1.2f);
+        drawText(L"Retry", rRetry, fmtSection_.Get(), colText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        drawRoundedCard(rDis, 9.0f * S,
+                        hoveredWidgetId_ == W_FATAL_DISMISS ? colCardHov : colGlass, colBorder);
+        drawText(L"Dismiss", rDis, fmtSmall_.Get(), colText, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    HRESULT hr = d2dCtx_->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        releaseSwapchainTargets();
+    }
 }

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 
@@ -76,8 +77,20 @@ public:
 
     STDMETHODIMP OnReadSample(HRESULT hrStatus, DWORD dwStreamIndex, DWORD dwStreamFlags,
                               LONGLONG llTimestamp, IMFSample* pSample) override {
-        if (auto* o = owner_.load(std::memory_order_acquire)) {
-            o->onSample(hrStatus, dwStreamIndex, dwStreamFlags, llTimestamp, pSample);
+        VideoCapture* o = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(cbMutex_);
+            o = owner_;
+            if (!o) return S_OK;
+            ++inFlight_;
+        }
+        o->onSample(hrStatus, dwStreamIndex, dwStreamFlags, llTimestamp, pSample);
+        {
+            std::lock_guard<std::mutex> lk(cbMutex_);
+            --inFlight_;
+            if (inFlight_ == 0 && !owner_) {
+                cbCv_.notify_all();
+            }
         }
         return S_OK;
     }
@@ -85,10 +98,17 @@ public:
     STDMETHODIMP OnFlush(DWORD) override { return S_OK; }
     STDMETHODIMP OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
 
-    void detach() { owner_ = nullptr; }
+    void detach() {
+        std::unique_lock<std::mutex> lk(cbMutex_);
+        owner_ = nullptr;
+        cbCv_.wait(lk, [this] { return inFlight_ == 0; });
+    }
 
 private:
-    std::atomic<VideoCapture*> owner_;
+    std::mutex cbMutex_;
+    std::condition_variable cbCv_;
+    VideoCapture* owner_ = nullptr;
+    int inFlight_ = 0;
     LONG refCount_;
 };
 
@@ -273,16 +293,23 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
     uint32_t pureBlack = 0;
     uint32_t total = 0;
 
+    const uint64_t absPitch = static_cast<uint64_t>(
+        pitch < 0 ? -static_cast<int64_t>(pitch) : static_cast<int64_t>(pitch));
     auto rowPtr = [&](uint32_t row) -> const uint8_t* {
+        size_t off = static_cast<size_t>(row) * static_cast<size_t>(absPitch);
+        if (dataSize > 0 && off >= dataSize) return nullptr;
         if (pitch >= 0) {
-            size_t off = static_cast<size_t>(row) * static_cast<size_t>(pitch);
-            if (dataSize > 0 && off >= dataSize) return nullptr;
             return data + off;
         } else {
             return data + static_cast<ptrdiff_t>(row) * static_cast<ptrdiff_t>(pitch);
         }
     };
-    const uint32_t absPitch = static_cast<uint32_t>(pitch < 0 ? -pitch : pitch);
+    auto inRowBounds = [&](uint32_t row, uint32_t endByte) -> bool {
+        if (endByte >= absPitch) return false;
+        if (dataSize == 0) return true;
+        size_t off = static_cast<size_t>(row) * static_cast<size_t>(absPitch);
+        return off < dataSize && static_cast<size_t>(endByte) < (dataSize - off);
+    };
 
     for (int j = 0; j < gy; ++j) {
         uint32_t y = static_cast<uint32_t>(((j + 0.5) * 0.98 + 0.01 * gy) * height / gy);
@@ -290,9 +317,10 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
         const uint8_t* yRow = rowPtr(y);
         if (!yRow) continue;
 
+        const uint32_t uvRowIdx = height + y / 2;
         const uint8_t* uvRow = nullptr;
         if (fmt == CapturePixelFormat::NV12 || fmt == CapturePixelFormat::P010) {
-            uvRow = rowPtr(height + y / 2);
+            uvRow = rowPtr(uvRowIdx);
             if (!uvRow) continue;
         }
 
@@ -304,7 +332,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
             switch (fmt) {
                 case CapturePixelFormat::NV12: {
                     uint32_t uvX = x & ~1u;
-                    if (x >= absPitch || uvX + 1 >= absPitch) continue;
+                    if (!inRowBounds(y, x) || !inRowBounds(uvRowIdx, uvX + 1)) continue;
                     Y = yRow[x];
                     U = uvRow[uvX];
                     V = uvRow[uvX + 1];
@@ -312,7 +340,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
                 }
                 case CapturePixelFormat::YUY2: {
                     uint32_t off = (x & ~1u) * 2;
-                    if (off + 3 >= absPitch) continue;
+                    if (!inRowBounds(y, off + 3)) continue;
                     Y = yRow[off + ((x & 1u) ? 2 : 0)];
                     U = yRow[off + 1];
                     V = yRow[off + 3];
@@ -321,7 +349,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
                 case CapturePixelFormat::P010: {
                     uint32_t yOff = x * 2;
                     uint32_t uvOff = (x & ~1u) * 2;
-                    if (yOff + 1 >= absPitch || uvOff + 3 >= absPitch) continue;
+                    if (!inRowBounds(y, yOff + 1) || !inRowBounds(uvRowIdx, uvOff + 3)) continue;
                     // High byte of 16-bit little-endian P010 sample maps cleanly to 8-bit [0..255]
                     Y = yRow[yOff + 1];
                     U = uvRow[uvOff + 1];
@@ -330,7 +358,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
                 }
                 case CapturePixelFormat::BGRA32: {
                     uint32_t off = x * 4;
-                    if (off + 2 >= absPitch) continue;
+                    if (!inRowBounds(y, off + 2)) continue;
                     int B = yRow[off];
                     int G = yRow[off + 1];
                     int R = yRow[off + 2];
@@ -341,7 +369,7 @@ SignalMetrics VideoCapture::analyzeFrame(const uint8_t* data, size_t dataSize,
                 }
                 case CapturePixelFormat::BGR24: {
                     uint32_t off = x * 3;
-                    if (off + 2 >= absPitch) continue;
+                    if (!inRowBounds(y, off + 2)) continue;
                     int B = yRow[off];
                     int G = yRow[off + 1];
                     int R = yRow[off + 2];
@@ -407,6 +435,11 @@ SignalMetrics VideoCapture::analyzeFrame(const CapturedFrame& frame) {
 bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo& mode) {
     stop();
 
+    auto setLastError = [&](std::wstring err) {
+        std::lock_guard<std::mutex> lk(frameMutex_);
+        lastError_ = std::move(err);
+    };
+
     {
         std::lock_guard<std::mutex> lk(frameMutex_);
         lastError_.clear();
@@ -416,7 +449,7 @@ bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo
     ComPtr<IMFAttributes> devAttrs;
     HRESULT hr = MFCreateAttributes(&devAttrs, 2);
     if (FAILED(hr)) {
-        lastError_ = L"Failed to create MF device attributes";
+        setLastError(L"Failed to create MF device attributes");
         return false;
     }
     devAttrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
@@ -424,14 +457,19 @@ bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo
 
     hr = MFCreateDeviceSource(devAttrs.Get(), &impl_->source);
     if (FAILED(hr)) {
-        lastError_ = L"Could not open capture device (may be in use by OBS/RECentral)";
+        setLastError(L"Could not open capture device (may be in use by OBS/RECentral)");
         return false;
     }
 
     impl_->callback.Attach(new ReaderCallback(this));
 
     ComPtr<IMFAttributes> readerAttrs;
-    MFCreateAttributes(&readerAttrs, 4);
+    hr = MFCreateAttributes(&readerAttrs, 4);
+    if (FAILED(hr) || !readerAttrs) {
+        setLastError(L"Failed to create Media Foundation reader attributes");
+        stop();
+        return false;
+    }
     readerAttrs->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, impl_->callback.Get());
     readerAttrs->SetUINT32(MF_LOW_LATENCY, TRUE);
     // Enable video processing only when MJPEG needs decoding to NV12
@@ -441,7 +479,7 @@ bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo
 
     hr = MFCreateSourceReaderFromMediaSource(impl_->source.Get(), readerAttrs.Get(), &impl_->reader);
     if (FAILED(hr)) {
-        lastError_ = L"Failed to create Media Foundation SourceReader";
+        setLastError(L"Failed to create Media Foundation SourceReader");
         stop();
         return false;
     }
@@ -452,15 +490,19 @@ bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo
     if (SUCCEEDED(hr) && nativeType) {
         if (isMjpg) {
             // Configure native input as MJPG, then ask reader to decode to NV12
-            impl_->reader->SetCurrentMediaType(mode.nativeStreamIndex, nullptr, nativeType.Get());
-            ComPtr<IMFMediaType> outType;
-            MFCreateMediaType(&outType);
-            outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-            MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, mode.width, mode.height);
-            MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, mode.fpsNum, mode.fpsDen);
-            hr = impl_->reader->SetCurrentMediaType(mode.nativeStreamIndex, nullptr, outType.Get());
-            impl_->outputFormat = CapturePixelFormat::NV12;
+            hr = impl_->reader->SetCurrentMediaType(mode.nativeStreamIndex, nullptr, nativeType.Get());
+            if (SUCCEEDED(hr)) {
+                ComPtr<IMFMediaType> outType;
+                hr = MFCreateMediaType(&outType);
+                if (SUCCEEDED(hr) && outType) {
+                    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                    MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, mode.width, mode.height);
+                    MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, mode.fpsNum, mode.fpsDen);
+                    hr = impl_->reader->SetCurrentMediaType(mode.nativeStreamIndex, nullptr, outType.Get());
+                    impl_->outputFormat = CapturePixelFormat::NV12;
+                }
+            }
         } else {
             hr = impl_->reader->SetCurrentMediaType(mode.nativeStreamIndex, nullptr, nativeType.Get());
             impl_->outputFormat = mode.format;
@@ -468,7 +510,7 @@ bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo
     }
 
     if (FAILED(hr)) {
-        lastError_ = L"Failed to apply selected capture resolution/format";
+        setLastError(L"Failed to apply selected capture resolution/format");
         stop();
         return false;
     }
@@ -503,11 +545,16 @@ bool VideoCapture::start(const std::wstring& symbolicLink, const CaptureModeInfo
 
     hr = impl_->reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, nullptr, nullptr, nullptr);
     if (FAILED(hr)) {
-        lastError_ = L"Failed to start video stream read";
+        setLastError(L"Failed to start video stream read");
         stop();
         return false;
     }
 
+    return true;
+}
+
+bool VideoCapture::TryReapWorker() {
+    // Windows teardown is synchronous (Media Foundation); nothing to reap.
     return true;
 }
 
@@ -602,7 +649,7 @@ void VideoCapture::onSample(HRESULT hrStatus, DWORD, DWORD dwStreamFlags, LONGLO
 
                     bool hasPic = latestHasPicture_.load(std::memory_order_relaxed);
                     if (shouldProbe) {
-                        SignalMetrics sm = analyzeFrame(srcPtr, pitch >= 0 ? availBytes : 0, w, h,
+                        SignalMetrics sm = analyzeFrame(srcPtr, availBytes, w, h,
                                                         static_cast<int32_t>(pitch), fmt);
                         hasPic = sm.hasPicture;
                         latestHasPicture_.store(hasPic, std::memory_order_release);
@@ -651,8 +698,9 @@ void VideoCapture::onSample(HRESULT hrStatus, DWORD, DWORD dwStreamFlags, LONGLO
         }
     }
 
-    if (running_.load(std::memory_order_acquire) && impl_->reader) {
-        impl_->reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, nullptr, nullptr, nullptr);
+    ComPtr<IMFSourceReader> reader = impl_ ? impl_->reader : nullptr;
+    if (running_.load(std::memory_order_acquire) && reader) {
+        reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, nullptr, nullptr, nullptr);
     }
 }
 

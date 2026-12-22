@@ -16,6 +16,7 @@ enum class TrayAction {
     ToggleAutoStandby,
     ToggleStartWithOs,
     RefreshDevices,
+    ResetUsb,
     Exit,
 };
 

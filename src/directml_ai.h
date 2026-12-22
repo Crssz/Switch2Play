@@ -61,8 +61,9 @@ private:
     std::unique_ptr<Impl> impl_;
 
 #ifdef _WIN32
-    bool ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1x);
-    void waitGpuIdle();
+    bool ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1x, int slot);
+    bool waitGpuIdle();
+    void releaseIoSlot(int slot);
     void releaseIoResources();
 #endif
 
@@ -84,9 +85,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device5> d3d11Dev5_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext4> d3d11Ctx4_;
     Microsoft::WRL::ComPtr<ID3D11Fence> fence11_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> inSharedTex11_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> outSharedTex11_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outSharedSrv11_;
 
     // DX12 + DirectML core
     Microsoft::WRL::ComPtr<ID3D12Device> d3d12Dev_;
@@ -106,13 +104,19 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvUavHeap_;
     uint32_t descSize_ = 0;
 
-    // Per-resolution shared textures & DirectML tensor buffers
-    uint32_t curInW_ = 0, curInH_ = 0;
-    uint32_t curOutW_ = 0, curOutH_ = 0;
-    bool curResolve1x_ = true;
-    Microsoft::WRL::ComPtr<ID3D12Resource> inSharedTex12_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> outSharedTex12_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> inDmlBuf12_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> outDmlBuf12_;
+    // Per-mode (0 = scale/2x output, 1 = 1x/SSAA resolve) shared textures & DirectML tensor buffers
+    struct IoSlot {
+        uint32_t inW = 0, inH = 0;
+        uint32_t outW = 0, outH = 0;
+        bool resolve1x = true;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> inSharedTex11;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> outSharedTex11;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outSharedSrv11;
+        Microsoft::WRL::ComPtr<ID3D12Resource> inSharedTex12;
+        Microsoft::WRL::ComPtr<ID3D12Resource> outSharedTex12;
+        Microsoft::WRL::ComPtr<ID3D12Resource> inDmlBuf12;
+        Microsoft::WRL::ComPtr<ID3D12Resource> outDmlBuf12;
+    };
+    IoSlot ioSlots_[2];
 #endif
 };

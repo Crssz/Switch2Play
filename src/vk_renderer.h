@@ -79,6 +79,12 @@ private:
     bool ensureOutputResources(uint32_t outW, uint32_t outH);
     bool ensureOverlayResources(uint32_t w, uint32_t h);
 
+    static constexpr uint64_t kFenceTimeoutNs = 2000000000ULL;
+    static constexpr uint64_t kAcquireTimeoutNs = 1000000000ULL;
+    bool waitFence(VkFence fence, const char* label, uint64_t timeoutNs = kFenceTimeoutNs);
+    bool waitDeviceIdle(const char* label);
+
+    void beginUboSlot(int slot);
     uint32_t pushUbo(const void* data, size_t size);
     void transitionImage(VkCommandBuffer cmd, GpuTex& tex, VkImageLayout newLayout,
                          VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage,
@@ -109,6 +115,7 @@ private:
     SDL_Window* window_ = nullptr;
     uint32_t winW_ = 1280;
     uint32_t winH_ = 720;
+    bool deviceLost_ = false;
     bool pendingResize_ = false;
 
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -130,6 +137,8 @@ private:
     std::vector<VkFramebuffer> swapFramebuffers_;
     std::vector<VkSemaphore> renderFinishedSems_;
     VkRenderPass renderPass_ = VK_NULL_HANDLE;
+    VkFormat renderPassFormat_ = VK_FORMAT_UNDEFINED;
+    std::string spvDir_;
 
     static constexpr int kMaxFramesInFlight = 2;
     FrameSync frames_[kMaxFramesInFlight]{};
@@ -148,12 +157,18 @@ private:
     VkDescriptorSetLayout descLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayout_ = VK_NULL_HANDLE;
 
-    // UBO ring buffer
+    // UBO ring buffer partitioned per command slot (frames_[0..1] + ingest)
     VkBuffer uboBuf_ = VK_NULL_HANDLE;
     VkDeviceMemory uboMem_ = VK_NULL_HANDLE;
     void* uboMapped_ = nullptr;
-    size_t uboSize_ = 1024 * 1024;
-    size_t uboOffset_ = 0;
+    static constexpr size_t kUboTotalSize = 1024 * 1024;
+    static constexpr size_t kUboFrameSlotSize = 256 * 1024;
+    static constexpr size_t kUboIngestSlotOffset = kMaxFramesInFlight * kUboFrameSlotSize;
+    static constexpr size_t kUboIngestSlotSize = kUboTotalSize - kUboIngestSlotOffset;
+    size_t uboSize_ = kUboTotalSize;
+    size_t uboSlotBase_ = kUboIngestSlotOffset;
+    size_t uboSlotLimit_ = kUboTotalSize;
+    size_t uboOffset_ = kUboIngestSlotOffset;
     size_t uboAlign_ = 256;
 
     // Raw upload staging buffer
@@ -225,6 +240,7 @@ private:
     uint32_t frameIdx_ = 0;
     bool fgComputedForCurrent_ = false;
     bool flowComputedForCurrent_ = false;
+    uint32_t flowFrames_ = 0;
     bool taaResetPending_ = true;
     AntiAliasMode lastAaMode_ = AntiAliasMode::Off;
     bool lastTaaEnabled_ = false;

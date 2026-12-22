@@ -10,6 +10,7 @@
 #include <map>
 #endif
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 const wchar_t* ToString(AntiAliasMode m) {
@@ -61,7 +62,8 @@ static float ReadIniFloat(const wchar_t* sec, const wchar_t* key, float defVal, 
     wchar_t buf[64]{};
     GetPrivateProfileStringW(sec, key, L"", buf, 64, path);
     if (buf[0] == L'\0') return defVal;
-    return static_cast<float>(_wtof(buf));
+    float v = static_cast<float>(_wtof(buf));
+    return std::isfinite(v) ? v : defVal;
 }
 
 static void WriteIniFloat(const wchar_t* sec, const wchar_t* key, float val, const wchar_t* path) {
@@ -217,7 +219,10 @@ bool AppSettings::load(const std::wstring& path) {
         if (sit == ini.end()) return def;
         auto kit = sit->second.find(key);
         if (kit == sit->second.end() || kit->second.empty()) return def;
-        try { return std::stof(kit->second); } catch (...) { return def; }
+        try {
+            float v = std::stof(kit->second);
+            return std::isfinite(v) ? v : def;
+        } catch (...) { return def; }
     };
 
     preferredVideoDevice = getStr("Capture", "VideoDevice", preferredVideoDevice);

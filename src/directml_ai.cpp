@@ -62,12 +62,15 @@ struct DirectMLAiEngine::Impl {
     const OrtDmlApi* dmlApi = nullptr;
     std::unique_ptr<Ort::Env> env;
     std::unique_ptr<Ort::Session> session;
-    std::unique_ptr<Ort::IoBinding> ioBinding;
     Ort::MemoryInfo dmlMemInfo{nullptr};
-    Ort::Value inTensor{nullptr};
-    Ort::Value outTensor{nullptr};
-    void* inDmlAlloc = nullptr;
-    void* outDmlAlloc = nullptr;
+    struct IoBindingData {
+        std::unique_ptr<Ort::IoBinding> ioBinding;
+        Ort::Value inTensor{nullptr};
+        Ort::Value outTensor{nullptr};
+        void* inDmlAlloc = nullptr;
+        void* outDmlAlloc = nullptr;
+    };
+    IoBindingData io[2];
 
     std::string inputName;
     std::string outputName;
@@ -80,42 +83,86 @@ DirectMLAiEngine::~DirectMLAiEngine() {
     shutdown();
 }
 
-void DirectMLAiEngine::waitGpuIdle() {
-    if (!cmdQueue_ || !fence12_ || !fenceEvent_) return;
+bool DirectMLAiEngine::waitGpuIdle() {
+    if (!cmdQueue_ || !fence12_ || !fenceEvent_) return false;
     ++fenceVal_;
-    if (SUCCEEDED(cmdQueue_->Signal(fence12_.Get(), fenceVal_))) {
-        if (fence12_->GetCompletedValue() < fenceVal_) {
-            fence12_->SetEventOnCompletion(fenceVal_, fenceEvent_);
-            WaitForSingleObject(fenceEvent_, 5000);
+    if (FAILED(cmdQueue_->Signal(fence12_.Get(), fenceVal_))) {
+        return false;
+    }
+    if (fence12_->GetCompletedValue() < fenceVal_) {
+        if (FAILED(fence12_->SetEventOnCompletion(fenceVal_, fenceEvent_))) {
+            return false;
+        }
+        if (WaitForSingleObject(fenceEvent_, 5000) != WAIT_OBJECT_0) {
+            return false;
         }
     }
+    return true;
+}
+
+void DirectMLAiEngine::releaseIoSlot(int slot) {
+    if (slot < 0 || slot > 1) return;
+    if (!waitGpuIdle() && cmdQueue_ && fence12_ && fenceEvent_) {
+        statusText_ = L"DirectML GPU wait timeout during release";
+    }
+    if (impl_) {
+        auto& b = impl_->io[slot];
+        b.ioBinding.reset();
+        b.inTensor = Ort::Value{nullptr};
+        b.outTensor = Ort::Value{nullptr};
+        if (impl_->dmlApi) {
+            if (b.inDmlAlloc) {
+                impl_->dmlApi->FreeGPUAllocation(b.inDmlAlloc);
+                b.inDmlAlloc = nullptr;
+            }
+            if (b.outDmlAlloc) {
+                impl_->dmlApi->FreeGPUAllocation(b.outDmlAlloc);
+                b.outDmlAlloc = nullptr;
+            }
+        }
+    }
+    auto& s = ioSlots_[slot];
+    s.outSharedSrv11.Reset();
+    s.outSharedTex11.Reset();
+    s.inSharedTex11.Reset();
+    s.inSharedTex12.Reset();
+    s.outSharedTex12.Reset();
+    s.inDmlBuf12.Reset();
+    s.outDmlBuf12.Reset();
+    s.inW = s.inH = s.outW = s.outH = 0;
 }
 
 void DirectMLAiEngine::releaseIoResources() {
-    waitGpuIdle();
-    if (impl_) {
-        impl_->ioBinding.reset();
-        impl_->inTensor = Ort::Value{nullptr};
-        impl_->outTensor = Ort::Value{nullptr};
-        if (impl_->dmlApi) {
-            if (impl_->inDmlAlloc) {
-                impl_->dmlApi->FreeGPUAllocation(impl_->inDmlAlloc);
-                impl_->inDmlAlloc = nullptr;
-            }
-            if (impl_->outDmlAlloc) {
-                impl_->dmlApi->FreeGPUAllocation(impl_->outDmlAlloc);
-                impl_->outDmlAlloc = nullptr;
+    if (!waitGpuIdle() && cmdQueue_ && fence12_ && fenceEvent_) {
+        statusText_ = L"DirectML GPU wait timeout during release";
+    }
+    for (int slot = 0; slot < 2; ++slot) {
+        if (impl_) {
+            auto& b = impl_->io[slot];
+            b.ioBinding.reset();
+            b.inTensor = Ort::Value{nullptr};
+            b.outTensor = Ort::Value{nullptr};
+            if (impl_->dmlApi) {
+                if (b.inDmlAlloc) {
+                    impl_->dmlApi->FreeGPUAllocation(b.inDmlAlloc);
+                    b.inDmlAlloc = nullptr;
+                }
+                if (b.outDmlAlloc) {
+                    impl_->dmlApi->FreeGPUAllocation(b.outDmlAlloc);
+                    b.outDmlAlloc = nullptr;
+                }
             }
         }
+        auto& s = ioSlots_[slot];
+        s.outSharedSrv11.Reset();
+        s.outSharedTex11.Reset();
+        s.inSharedTex11.Reset();
+        s.inSharedTex12.Reset();
+        s.outSharedTex12.Reset();
+        s.inDmlBuf12.Reset();
+        s.outDmlBuf12.Reset();
+        s.inW = s.inH = s.outW = s.outH = 0;
     }
-    outSharedSrv11_.Reset();
-    outSharedTex11_.Reset();
-    inSharedTex11_.Reset();
-    inSharedTex12_.Reset();
-    outSharedTex12_.Reset();
-    inDmlBuf12_.Reset();
-    outDmlBuf12_.Reset();
-    curInW_ = curInH_ = curOutW_ = curOutH_ = 0;
 }
 
 void DirectMLAiEngine::shutdown() {
@@ -223,6 +270,10 @@ bool DirectMLAiEngine::initialize(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d
         return false;
     }
     fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!fenceEvent_) {
+        statusText_ = L"CreateEventW failed";
+        return false;
+    }
 
     // DirectML Device
     if (FAILED(DMLCreateDevice(d3d12Dev_.Get(), DML_CREATE_DEVICE_FLAG_NONE, IID_PPV_ARGS(&impl_->dmlDev)))) {
@@ -321,7 +372,7 @@ bool DirectMLAiEngine::initialize(ID3D11Device* d3d11Dev, ID3D11DeviceContext* d
     }
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
-    hd.NumDescriptors = 4;
+    hd.NumDescriptors = 8; // 4 descriptors per IO slot (0 = scale/2x, 1 = 1x/SSAA resolve)
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(d3d12Dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvUavHeap_)))) {
@@ -413,14 +464,37 @@ bool DirectMLAiEngine::loadModel(int index) {
 
         auto inTypeInfo = impl_->session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
         impl_->elemType = inTypeInfo.GetElementType();
+        if (impl_->elemType != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+            impl_->elemType != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+            impl_->session.reset();
+            statusText_ = L"Unsupported ONNX element type (need FP16/FP32)";
+            return false;
+        }
         modelIsFp16_ = (impl_->elemType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
         auto inShape = inTypeInfo.GetShape();
-        modelChannels_ = (inShape.size() == 4 && inShape[1] > 0) ? static_cast<uint32_t>(inShape[1]) : 3u;
-        if (modelChannels_ != 1u && modelChannels_ != 3u) modelChannels_ = 3u;
+        if (inShape.size() == 4 && inShape[1] > 0) {
+            if (inShape[1] != 1 && inShape[1] != 3) {
+                impl_->session.reset();
+                statusText_ = L"Unsupported ONNX channel count (need 1 or 3)";
+                return false;
+            }
+            modelChannels_ = static_cast<uint32_t>(inShape[1]);
+        } else {
+            modelChannels_ = 3u;
+        }
 
-        // Probe exact output scale (1x vs 2x) using a tiny 16x16 dummy run on CPU memory
+        // Determine output scale (1x, 2x, 4x): prefer static shape metadata before dummy probe
         modelScale_ = 1u;
-        {
+        auto outTypeInfo = impl_->session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo();
+        auto staticOutShape = outTypeInfo.GetShape();
+        const bool hasStaticSpatial =
+            (inShape.size() == 4 && inShape[2] > 0 && inShape[3] > 0 &&
+             staticOutShape.size() == 4 && staticOutShape[2] > 0 && staticOutShape[3] >= inShape[3]);
+        if (hasStaticSpatial) {
+            uint32_t s = static_cast<uint32_t>(staticOutShape[3] / inShape[3]);
+            if (s == 1u || s == 2u || s == 4u) modelScale_ = s;
+        } else {
+            // Probe exact output scale (1x vs 2x vs 4x) using a tiny 16x16 dummy run on CPU memory
             const int64_t probeW = 16, probeH = 16;
             std::array<int64_t, 4> pShape = { 1, static_cast<int64_t>(modelChannels_), probeH, probeW };
             size_t elemBytes = modelIsFp16_ ? 2 : 4;
@@ -457,17 +531,21 @@ bool DirectMLAiEngine::loadModel(int index) {
     }
 }
 
-bool DirectMLAiEngine::ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1x) {
+bool DirectMLAiEngine::ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1x, int slot) {
     if (!initialized_ || !modelLoaded_ || !impl_->session) return false;
+    if (slot < 0 || slot > 1) return false;
     uint32_t dstW = resolveTo1x ? inW : (inW * modelScale_);
     uint32_t dstH = resolveTo1x ? inH : (inH * modelScale_);
 
-    if (curInW_ == inW && curInH_ == inH && curOutW_ == dstW && curOutH_ == dstH &&
-        curResolve1x_ == resolveTo1x && inSharedTex11_ && outSharedSrv11_ && impl_->ioBinding) {
+    auto& ioSlot = ioSlots_[slot];
+    auto& ioBind = impl_->io[slot];
+
+    if (ioSlot.inW == inW && ioSlot.inH == inH && ioSlot.outW == dstW && ioSlot.outH == dstH &&
+        ioSlot.resolve1x == resolveTo1x && ioSlot.inSharedTex11 && ioSlot.outSharedSrv11 && ioBind.ioBinding) {
         return true;
     }
 
-    releaseIoResources();
+    releaseIoSlot(slot);
 
     D3D12_HEAP_PROPERTIES defaultHeap{};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -523,8 +601,9 @@ bool DirectMLAiEngine::ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1
     };
 
     ComPtr<ID3D11ShaderResourceView> unusedInSrv;
-    if (!makeSharedTex(inW, inH, false, inSharedTex11_, unusedInSrv, inSharedTex12_, L"in") ||
-        !makeSharedTex(dstW, dstH, true, outSharedTex11_, outSharedSrv11_, outSharedTex12_, L"out")) {
+    if (!makeSharedTex(inW, inH, false, ioSlot.inSharedTex11, unusedInSrv, ioSlot.inSharedTex12, L"in") ||
+        !makeSharedTex(dstW, dstH, true, ioSlot.outSharedTex11, ioSlot.outSharedSrv11, ioSlot.outSharedTex12, L"out")) {
+        releaseIoSlot(slot);
         return false;
     }
 
@@ -553,14 +632,16 @@ bool DirectMLAiEngine::ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1
             nullptr, IID_PPV_ARGS(&outBuf)));
     };
 
-    if (!makeBuf(inBytes, inDmlBuf12_) || !makeBuf(outBytes, outDmlBuf12_)) {
+    if (!makeBuf(inBytes, ioSlot.inDmlBuf12) || !makeBuf(outBytes, ioSlot.outDmlBuf12)) {
+        releaseIoSlot(slot);
         statusText_ = L"DML err: makeBuf";
         return false;
     }
 
-    // 4. Populate DX12 Descriptor Heap:
-    // [0] SRV inSharedTex12_, [1] SRV outDmlBuf12_, [2] UAV inDmlBuf12_, [3] UAV outSharedTex12_
+    // 4. Populate DX12 Descriptor Heap for this slot (base = slot * 4):
+    // [+0] SRV inSharedTex12, [+1] SRV outDmlBuf12, [+2] UAV inDmlBuf12, [+3] UAV outSharedTex12
     const DXGI_FORMAT bufFmt = modelIsFp16_ ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R32_FLOAT;
+    const uint32_t descBase = static_cast<uint32_t>(slot * 4);
     D3D12_CPU_DESCRIPTOR_HANDLE cpuBase = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
 
     {
@@ -569,7 +650,7 @@ bool DirectMLAiEngine::ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         d.Texture2D.MipLevels = 1;
-        d3d12Dev_->CreateShaderResourceView(inSharedTex12_.Get(), &d, { cpuBase.ptr + 0 * descSize_ });
+        d3d12Dev_->CreateShaderResourceView(ioSlot.inSharedTex12.Get(), &d, { cpuBase.ptr + (descBase + 0) * descSize_ });
     }
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
@@ -579,7 +660,7 @@ bool DirectMLAiEngine::ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1
         d.Buffer.FirstElement = 0;
         d.Buffer.NumElements = static_cast<UINT>(outElems);
         d.Buffer.StructureByteStride = 0;
-        d3d12Dev_->CreateShaderResourceView(outDmlBuf12_.Get(), &d, { cpuBase.ptr + 1 * descSize_ });
+        d3d12Dev_->CreateShaderResourceView(ioSlot.outDmlBuf12.Get(), &d, { cpuBase.ptr + (descBase + 1) * descSize_ });
     }
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
@@ -588,28 +669,30 @@ bool DirectMLAiEngine::ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1
         d.Buffer.FirstElement = 0;
         d.Buffer.NumElements = static_cast<UINT>(inElems);
         d.Buffer.StructureByteStride = 0;
-        d3d12Dev_->CreateUnorderedAccessView(inDmlBuf12_.Get(), nullptr, &d, { cpuBase.ptr + 2 * descSize_ });
+        d3d12Dev_->CreateUnorderedAccessView(ioSlot.inDmlBuf12.Get(), nullptr, &d, { cpuBase.ptr + (descBase + 2) * descSize_ });
     }
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
         d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        d3d12Dev_->CreateUnorderedAccessView(outSharedTex12_.Get(), nullptr, &d, { cpuBase.ptr + 3 * descSize_ });
+        d3d12Dev_->CreateUnorderedAccessView(ioSlot.outSharedTex12.Get(), nullptr, &d, { cpuBase.ptr + (descBase + 3) * descSize_ });
     }
 
     // 5. Bind DirectML GPU Tensor Allocations via Ort::IoBinding (zero-copy!)
     try {
-        OrtStatus* s1 = impl_->dmlApi->CreateGPUAllocationFromD3DResource(inDmlBuf12_.Get(), &impl_->inDmlAlloc);
+        OrtStatus* s1 = impl_->dmlApi->CreateGPUAllocationFromD3DResource(ioSlot.inDmlBuf12.Get(), &ioBind.inDmlAlloc);
         if (s1) {
             std::string msg = Ort::GetApi().GetErrorMessage(s1);
             Ort::GetApi().ReleaseStatus(s1);
+            releaseIoSlot(slot);
             statusText_ = L"DML err alloc in: " + std::wstring(msg.begin(), msg.end());
             return false;
         }
-        OrtStatus* s2 = impl_->dmlApi->CreateGPUAllocationFromD3DResource(outDmlBuf12_.Get(), &impl_->outDmlAlloc);
+        OrtStatus* s2 = impl_->dmlApi->CreateGPUAllocationFromD3DResource(ioSlot.outDmlBuf12.Get(), &ioBind.outDmlAlloc);
         if (s2) {
             std::string msg = Ort::GetApi().GetErrorMessage(s2);
             Ort::GetApi().ReleaseStatus(s2);
+            releaseIoSlot(slot);
             statusText_ = L"DML err alloc out: " + std::wstring(msg.begin(), msg.end());
             return false;
         }
@@ -617,28 +700,28 @@ bool DirectMLAiEngine::ensureBuffers(uint32_t inW, uint32_t inH, bool resolveTo1
         std::array<int64_t, 4> inShape = { 1, static_cast<int64_t>(modelChannels_), inH, inW };
         std::array<int64_t, 4> outShape = { 1, static_cast<int64_t>(modelChannels_), modelOutH, modelOutW };
 
-        impl_->inTensor = Ort::Value::CreateTensor(
-            impl_->dmlMemInfo, impl_->inDmlAlloc, static_cast<size_t>(inElems * elemBytes),
+        ioBind.inTensor = Ort::Value::CreateTensor(
+            impl_->dmlMemInfo, ioBind.inDmlAlloc, static_cast<size_t>(inElems * elemBytes),
             inShape.data(), inShape.size(), impl_->elemType);
-        impl_->outTensor = Ort::Value::CreateTensor(
-            impl_->dmlMemInfo, impl_->outDmlAlloc, static_cast<size_t>(outElems * elemBytes),
+        ioBind.outTensor = Ort::Value::CreateTensor(
+            impl_->dmlMemInfo, ioBind.outDmlAlloc, static_cast<size_t>(outElems * elemBytes),
             outShape.data(), outShape.size(), impl_->elemType);
 
-        impl_->ioBinding = std::make_unique<Ort::IoBinding>(*impl_->session);
-        impl_->ioBinding->BindInput(impl_->inputName.c_str(), impl_->inTensor);
-        impl_->ioBinding->BindOutput(impl_->outputName.c_str(), impl_->outTensor);
+        ioBind.ioBinding = std::make_unique<Ort::IoBinding>(*impl_->session);
+        ioBind.ioBinding->BindInput(impl_->inputName.c_str(), ioBind.inTensor);
+        ioBind.ioBinding->BindOutput(impl_->outputName.c_str(), ioBind.outTensor);
     } catch (const std::exception& e) {
-        releaseIoResources();
+        releaseIoSlot(slot);
         std::string msg = e.what();
         statusText_ = L"DirectML IoBinding: " + std::wstring(msg.begin(), msg.end());
         return false;
     }
 
-    curInW_ = inW;
-    curInH_ = inH;
-    curOutW_ = dstW;
-    curOutH_ = dstH;
-    curResolve1x_ = resolveTo1x;
+    ioSlot.inW = inW;
+    ioSlot.inH = inH;
+    ioSlot.outW = dstW;
+    ioSlot.outH = dstH;
+    ioSlot.resolve1x = resolveTo1x;
     return true;
 }
 
@@ -652,18 +735,25 @@ ID3D11ShaderResourceView* DirectMLAiEngine::run(ID3D11Texture2D* srcTex11,
             return nullptr;
         }
     }
-    if (!ensureBuffers(inW, inH, resolveTo1x)) {
+    const int slot = resolveTo1x ? 1 : 0;
+    if (!ensureBuffers(inW, inH, resolveTo1x, slot)) {
         return nullptr;
     }
+    auto& ioSlot = ioSlots_[slot];
+    auto& ioBind = impl_->io[slot];
+    const uint32_t descBase = static_cast<uint32_t>(slot * 4);
 
     // Ensure previous frame's DX12 allocators have completed before resetting them
     if (fenceVal_ > 0 && fence12_->GetCompletedValue() < fenceVal_) {
-        fence12_->SetEventOnCompletion(fenceVal_, fenceEvent_);
-        WaitForSingleObject(fenceEvent_, 2000);
+        if (FAILED(fence12_->SetEventOnCompletion(fenceVal_, fenceEvent_)) ||
+            WaitForSingleObject(fenceEvent_, 2000) != WAIT_OBJECT_0) {
+            statusText_ = L"DirectML GPU wait timeout";
+            return nullptr;
+        }
     }
 
     // 1. DX11 -> DX12 handoff (GPU copy + shared fence signal)
-    d3d11Ctx4_->CopyResource(inSharedTex11_.Get(), srcTex11);
+    d3d11Ctx4_->CopyResource(ioSlot.inSharedTex11.Get(), srcTex11);
     const uint64_t dx11DoneVal = ++fenceVal_;
     d3d11Ctx4_->Signal(fence11_.Get(), dx11DoneVal);
     d3d11Ctx4_->Flush();
@@ -676,7 +766,7 @@ ID3D11ShaderResourceView* DirectMLAiEngine::run(ID3D11Texture2D* srcTex11,
     InteropCBData cb{};
     cb.inSize[0] = inW; cb.inSize[1] = inH;
     cb.modelOutSize[0] = modelOutW; cb.modelOutSize[1] = modelOutH;
-    cb.dstTexSize[0] = curOutW_; cb.dstTexSize[1] = curOutH_;
+    cb.dstTexSize[0] = ioSlot.outW; cb.dstTexSize[1] = ioSlot.outH;
     cb.channels = modelChannels_;
     cb.scale = modelScale_;
     cb.strength = strength;
@@ -691,16 +781,16 @@ ID3D11ShaderResourceView* DirectMLAiEngine::run(ID3D11Texture2D* srcTex11,
     cmdListPre_->SetComputeRootSignature(rootSig_.Get());
     cmdListPre_->SetDescriptorHeaps(1, heaps);
     cmdListPre_->SetComputeRoot32BitConstants(0, sizeof(InteropCBData) / 4, &cb, 0);
-    cmdListPre_->SetComputeRootDescriptorTable(1, { gpuBase.ptr + 0 * descSize_ });
-    cmdListPre_->SetComputeRootDescriptorTable(2, { gpuBase.ptr + 2 * descSize_ });
+    cmdListPre_->SetComputeRootDescriptorTable(1, { gpuBase.ptr + (descBase + 0) * descSize_ });
+    cmdListPre_->SetComputeRootDescriptorTable(2, { gpuBase.ptr + (descBase + 2) * descSize_ });
 
-    D3D12_RESOURCE_BARRIER bIn = TransitionBarrier(inSharedTex12_.Get(),
+    D3D12_RESOURCE_BARRIER bIn = TransitionBarrier(ioSlot.inSharedTex12.Get(),
                                                    D3D12_RESOURCE_STATE_COMMON,
                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     cmdListPre_->ResourceBarrier(1, &bIn);
     cmdListPre_->Dispatch(DivUp(inW, 16), DivUp(inH, 16), 1);
 
-    D3D12_RESOURCE_BARRIER bPreEnd = UavBarrier(inDmlBuf12_.Get());
+    D3D12_RESOURCE_BARRIER bPreEnd = UavBarrier(ioSlot.inDmlBuf12.Get());
     cmdListPre_->ResourceBarrier(1, &bPreEnd);
     cmdListPre_->Close();
 
@@ -709,11 +799,11 @@ ID3D11ShaderResourceView* DirectMLAiEngine::run(ID3D11Texture2D* srcTex11,
 
     // 3. DirectML ONNX Runtime GPU Inference (runs directly on cmdQueue_!)
     try {
-        impl_->session->Run(Ort::RunOptions{nullptr}, *impl_->ioBinding);
+        impl_->session->Run(Ort::RunOptions{nullptr}, *ioBind.ioBinding);
     } catch (const std::exception& e) {
         std::string msg = e.what();
         statusText_ = L"DirectML Run: " + std::wstring(msg.begin(), msg.end());
-        releaseIoResources();
+        releaseIoSlot(slot);
         return nullptr;
     }
 
@@ -723,21 +813,21 @@ ID3D11ShaderResourceView* DirectMLAiEngine::run(ID3D11Texture2D* srcTex11,
     cmdListPost_->SetComputeRootSignature(rootSig_.Get());
     cmdListPost_->SetDescriptorHeaps(1, heaps);
     cmdListPost_->SetComputeRoot32BitConstants(0, sizeof(InteropCBData) / 4, &cb, 0);
-    cmdListPost_->SetComputeRootDescriptorTable(1, { gpuBase.ptr + 0 * descSize_ });
-    cmdListPost_->SetComputeRootDescriptorTable(2, { gpuBase.ptr + 3 * descSize_ });
+    cmdListPost_->SetComputeRootDescriptorTable(1, { gpuBase.ptr + (descBase + 0) * descSize_ });
+    cmdListPost_->SetComputeRootDescriptorTable(2, { gpuBase.ptr + (descBase + 3) * descSize_ });
 
     D3D12_RESOURCE_BARRIER postBegin[3] = {
-        UavBarrier(outDmlBuf12_.Get()),
-        TransitionBarrier(outDmlBuf12_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        TransitionBarrier(outSharedTex12_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        UavBarrier(ioSlot.outDmlBuf12.Get()),
+        TransitionBarrier(ioSlot.outDmlBuf12.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        TransitionBarrier(ioSlot.outSharedTex12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
     };
     cmdListPost_->ResourceBarrier(3, postBegin);
-    cmdListPost_->Dispatch(DivUp(curOutW_, 16), DivUp(curOutH_, 16), 1);
+    cmdListPost_->Dispatch(DivUp(ioSlot.outW, 16), DivUp(ioSlot.outH, 16), 1);
 
     D3D12_RESOURCE_BARRIER postEnd[3] = {
-        TransitionBarrier(outSharedTex12_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-        TransitionBarrier(outDmlBuf12_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        TransitionBarrier(inSharedTex12_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+        TransitionBarrier(ioSlot.outSharedTex12.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+        TransitionBarrier(ioSlot.outDmlBuf12.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        TransitionBarrier(ioSlot.inSharedTex12.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
     };
     cmdListPost_->ResourceBarrier(3, postEnd);
     cmdListPost_->Close();
@@ -750,7 +840,7 @@ ID3D11ShaderResourceView* DirectMLAiEngine::run(ID3D11Texture2D* srcTex11,
     cmdQueue_->Signal(fence12_.Get(), dx12DoneVal);
     d3d11Ctx4_->Wait(fence11_.Get(), dx12DoneVal);
 
-    outW = curOutW_;
-    outH = curOutH_;
-    return outSharedSrv11_.Get();
+    outW = ioSlot.outW;
+    outH = ioSlot.outH;
+    return ioSlot.outSharedSrv11.Get();
 }

@@ -12,6 +12,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <climits>
+#include <algorithm>
 #else
 #include <csignal>
 #include <execinfo.h>
@@ -101,16 +106,26 @@ std::string exeDirectory() {
 
 void writeAll(int fd, const char* data, size_t len) {
     while (len > 0) {
+#ifdef _WIN32
+        unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(len, static_cast<size_t>(INT_MAX)));
+        int w = _write(fd, data, chunk);
+#else
         ssize_t w = ::write(fd, data, len);
+#endif
         if (w <= 0) break;
         data += w;
         len -= static_cast<size_t>(w);
     }
 }
 
+template <size_t N>
+void writeLiteral(int fd, const char (&lit)[N]) {
+    writeAll(fd, lit, N - 1);
+}
+
 void dumpRingTo(int fd) {
-    uint32_t next = gRingNext.load(std::memory_order_relaxed);
-    uint32_t n = gRingCount.load(std::memory_order_relaxed);
+    uint32_t next = gRingNext.load(std::memory_order_acquire);
+    uint32_t n = gRingCount.load(std::memory_order_acquire);
     if (n > static_cast<uint32_t>(kRingSlots)) n = kRingSlots;
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t idx = (next - n + i) & (kRingSlots - 1);
@@ -122,6 +137,35 @@ void dumpRingTo(int fd) {
 // ---- crash handlers ------------------------------------------------------
 
 #ifndef _WIN32
+
+void appendStr(char* buf, size_t cap, size_t& pos, const char* s) {
+    while (*s && pos < cap) buf[pos++] = *s++;
+}
+
+void appendUInt(char* buf, size_t cap, size_t& pos, uint64_t v, unsigned base) {
+    static const char kDigits[] = "0123456789abcdef";
+    char tmp[32];
+    size_t n = 0;
+    do {
+        tmp[n++] = kDigits[v % base];
+        v /= base;
+    } while (v != 0 && n < sizeof(tmp));
+    while (n > 0 && pos < cap) buf[pos++] = tmp[--n];
+}
+
+void appendInt(char* buf, size_t cap, size_t& pos, int v) {
+    if (v < 0) {
+        if (pos < cap) buf[pos++] = '-';
+        appendUInt(buf, cap, pos, static_cast<uint64_t>(-(static_cast<int64_t>(v))), 10);
+    } else {
+        appendUInt(buf, cap, pos, static_cast<uint64_t>(v), 10);
+    }
+}
+
+void appendPtr(char* buf, size_t cap, size_t& pos, const void* p) {
+    appendStr(buf, cap, pos, "0x");
+    appendUInt(buf, cap, pos, static_cast<uintptr_t>(reinterpret_cast<uintptr_t>(p)), 16);
+}
 
 void crashSignalHandler(int sig, siginfo_t* si, void*) {
     if (gCrashFd < 0) {
@@ -139,15 +183,22 @@ void crashSignalHandler(int sig, siginfo_t* si, void*) {
         default: break;
     }
     char hdr[256];
-    int n = snprintf(hdr, sizeof(hdr),
-                     "\n=== CRASH: signal %d (%s), si_addr=%p, tid=%d ===\n",
-                     sig, name, si ? si->si_addr : nullptr, currentTid());
-    writeAll(gCrashFd, hdr, static_cast<size_t>(n));
+    size_t n = 0;
+    appendStr(hdr, sizeof(hdr), n, "\n=== CRASH: signal ");
+    appendInt(hdr, sizeof(hdr), n, sig);
+    appendStr(hdr, sizeof(hdr), n, " (");
+    appendStr(hdr, sizeof(hdr), n, name);
+    appendStr(hdr, sizeof(hdr), n, "), si_addr=");
+    appendPtr(hdr, sizeof(hdr), n, si ? si->si_addr : nullptr);
+    appendStr(hdr, sizeof(hdr), n, ", tid=");
+    appendInt(hdr, sizeof(hdr), n, currentTid());
+    appendStr(hdr, sizeof(hdr), n, " ===\n");
+    writeAll(gCrashFd, hdr, n);
     dumpRingTo(gCrashFd);
     void* frames[64];
     int depth = backtrace(frames, 64);
     backtrace_symbols_fd(frames, depth, gCrashFd);
-    writeAll(gCrashFd, "=== end crash report ===\n\n", 24);
+    writeLiteral(gCrashFd, "=== end crash report ===\n\n");
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -205,15 +256,15 @@ LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
         }
         writeAll(gCrashFd, line, static_cast<size_t>(strlen(line)));
     }
-    writeAll(gCrashFd, "=== end crash report ===\n\n", 24);
+    writeLiteral(gCrashFd, "=== end crash report ===\n\n");
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 void terminateHandler() {
     if (gCrashFd >= 0) {
-        writeAll(gCrashFd, "\n=== CRASH: uncaught C++ exception (std::terminate) ===\n", 58);
+        writeLiteral(gCrashFd, "\n=== CRASH: uncaught C++ exception (std::terminate) ===\n");
         dumpRingTo(gCrashFd);
-        writeAll(gCrashFd, "=== end crash report ===\n\n", 24);
+        writeLiteral(gCrashFd, "=== end crash report ===\n\n");
     }
     abort();
 }
@@ -241,18 +292,19 @@ void init() {
 
     const char* envLevel = std::getenv("S2P_LOG");
     if (envLevel && envLevel[0]) {
+#ifdef _WIN32
+        if (!_stricmp(envLevel, "debug")) gLevel = Level::Debug;
+        else if (!_stricmp(envLevel, "info")) gLevel = Level::Info;
+        else if (!_stricmp(envLevel, "warn")) gLevel = Level::Warn;
+        else if (!_stricmp(envLevel, "error")) gLevel = Level::Error;
+        else if (!_stricmp(envLevel, "off")) gLevel = Level::Off;
+#else
         if (!strcasecmp(envLevel, "debug")) gLevel = Level::Debug;
         else if (!strcasecmp(envLevel, "info")) gLevel = Level::Info;
         else if (!strcasecmp(envLevel, "warn")) gLevel = Level::Warn;
         else if (!strcasecmp(envLevel, "error")) gLevel = Level::Error;
         else if (!strcasecmp(envLevel, "off")) gLevel = Level::Off;
-    }
-
-    // Rotate an oversized log so long-running sessions don't grow it forever.
-    struct stat st{};
-    if (stat(logPath.c_str(), &st) == 0 && st.st_size > kMaxLogBytes) {
-        std::remove((logPath + ".1").c_str());
-        std::rename(logPath.c_str(), (logPath + ".1").c_str());
+#endif
     }
 
 #ifdef _WIN32
@@ -261,11 +313,25 @@ void init() {
         if (!s.empty()) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), static_cast<int>(w.size()));
         return w;
     };
-    gLogFd = _wopen(toWide(logPath).c_str(), _O_WRONLY | _O_CREAT | _O_APPEND, 0644);
-    gCrashFd = _wopen(toWide(crashPath).c_str(), _O_WRONLY | _O_CREAT | _O_APPEND, 0644);
+    std::wstring wLogPath = toWide(logPath);
+    std::wstring wCrashPath = toWide(crashPath);
+    struct _stat64 st{};
+    if (_wstat64(wLogPath.c_str(), &st) == 0 && st.st_size > kMaxLogBytes) {
+        std::wstring wRot = wLogPath + L".1";
+        _wremove(wRot.c_str());
+        _wrename(wLogPath.c_str(), wRot.c_str());
+    }
+    gLogFd = _wopen(wLogPath.c_str(), _O_WRONLY | _O_CREAT | _O_APPEND, _S_IREAD | _S_IWRITE);
+    gCrashFd = _wopen(wCrashPath.c_str(), _O_WRONLY | _O_CREAT | _O_APPEND, _S_IREAD | _S_IWRITE);
 #else
-    gLogFd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-    gCrashFd = ::open(crashPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    // Rotate an oversized log so long-running sessions don't grow it forever.
+    struct stat st{};
+    if (stat(logPath.c_str(), &st) == 0 && st.st_size > kMaxLogBytes) {
+        std::remove((logPath + ".1").c_str());
+        std::rename(logPath.c_str(), (logPath + ".1").c_str());
+    }
+    gLogFd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    gCrashFd = ::open(crashPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
 #endif
 
     installCrashHandlers();
@@ -297,11 +363,14 @@ void write(Level lvl, const char* file, int line, const char* fmt, ...) {
     std::lock_guard<std::mutex> lock(gMutex);
     if (gLogFd >= 0) writeAll(gLogFd, lineBuf, static_cast<size_t>(n));
 
-    uint32_t idx = gRingNext.fetch_add(1, std::memory_order_relaxed) & (kRingSlots - 1);
+    uint32_t next = gRingNext.load(std::memory_order_relaxed);
+    uint32_t idx = next & (kRingSlots - 1);
+    gRing[idx].len.store(0, std::memory_order_release);
     memcpy(gRing[idx].data, lineBuf, static_cast<size_t>(n));
     gRing[idx].len.store(static_cast<uint16_t>(n), std::memory_order_release);
+    gRingNext.store(next + 1, std::memory_order_release);
     uint32_t c = gRingCount.load(std::memory_order_relaxed);
-    if (c < static_cast<uint32_t>(kRingSlots)) gRingCount.store(c + 1, std::memory_order_relaxed);
+    if (c < static_cast<uint32_t>(kRingSlots)) gRingCount.store(c + 1, std::memory_order_release);
 }
 
 } // namespace s2p::log

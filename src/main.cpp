@@ -18,6 +18,7 @@
 #include "capture_video.h"
 #include "capture_audio.h"
 #include "log.h"
+#include "version.h"
 #include "dx11_renderer.h"
 #include "overlay_ui.h"
 
@@ -265,8 +266,7 @@ public:
         bool forceShow = HasCommandLineFlag(L"--show");
         bool launchToTray = !forceShow && (HasCommandLineFlag(L"--tray") ||
                                            HasCommandLineFlag(L"--standby") ||
-                                           settings_.startInTray ||
-                                           (settings_.autoDetectSignal && settings_.autoStandbyOnSignalLoss));
+                                           settings_.startInTray);
         if (launchToTray) {
             inTray_ = true;
             ShowWindow(hwnd_, SW_HIDE);
@@ -592,13 +592,33 @@ private:
         video_.setStandbyMode(shouldStandby);
     }
 
+    void noteCaptureSuccess() {
+        captureFailCount_ = 0;
+        if (captureFatal_) {
+            captureFatal_ = false;
+            ui_.clearFatalError();
+        }
+    }
+
+    void noteCaptureFailure(const std::wstring& msg) {
+        statusMsg_ = msg;
+        ++captureFailCount_;
+        LOGW("capture failure %d/3: %ls", captureFailCount_, msg.c_str());
+        if (captureFailCount_ >= 3 && !captureFatal_) {
+            captureFatal_ = true;
+            LOGE("capture device failed repeatedly, showing error popup: %ls", msg.c_str());
+            ui_.setFatalError(msg);
+        }
+    }
+
     void updateSignalState(int64_t now) {
         // Auto-reconnect if capture device was disconnected or stream stalled
         int64_t lastSample = video_.lastSampleQpc();
         bool streamDead = !video_.isRunning() ||
                           (lastSample != 0 && qpcElapsedSec(lastSample, now) > 3.5) ||
                           (lastSample == 0 && captureStartQpc_ != 0 && qpcElapsedSec(captureStartQpc_, now) > 4.0);
-        if (streamDead && (lastReconnectAttemptQpc_ == 0 || qpcElapsedSec(lastReconnectAttemptQpc_, now) >= 3.5)) {
+        double retrySec = captureFatal_ ? 30.0 : 3.5;
+        if (streamDead && (lastReconnectAttemptQpc_ == 0 || qpcElapsedSec(lastReconnectAttemptQpc_, now) >= retrySec)) {
             lastReconnectAttemptQpc_ = now;
             LOGW("capture stream dead (running=%d), reconnecting", video_.isRunning() ? 1 : 0);
             discoverAndStartCapture();
@@ -715,13 +735,11 @@ private:
         captureStartQpc_ = qpcNow();
 
         if (devices_.empty()) {
-            statusMsg_ = L"No video capture devices found. Connect AVerMedia GC553G2 and press R to retry.";
+            noteCaptureFailure(L"No video capture devices found. Check the capture card USB cable, then press Retry.");
             LOGW("no video capture devices found");
             updateTrayTooltip();
             return;
         }
-        LOGI("enumerated %zu capture device(s), selected #%d", devices_.size(), activeDevIdx_);
-
         // Match preferred device (AVerMedia Live Gamer Ultra 2.1)
         std::wstring pref = ToLowerW(settings_.preferredVideoDevice);
         for (size_t i = 0; i < devices_.size(); ++i) {
@@ -735,6 +753,7 @@ private:
             }
         }
         if (activeDevIdx_ < 0) activeDevIdx_ = 0;
+        LOGI("enumerated %zu capture device(s), selected #%d", devices_.size(), activeDevIdx_);
 
         startSelectedDevice(settings_.selectedModeIndex);
         updateTrayTooltip();
@@ -749,7 +768,7 @@ private:
 
         modes_ = VideoCapture::enumerateModes(devices_[activeDevIdx_].symbolicLink);
         if (modes_.empty()) {
-            statusMsg_ = L"Capture device opened, but no supported video modes reported.";
+            noteCaptureFailure(L"Capture device opened, but reported no video modes. Check the USB cable, then press Retry.");
             LOGW("device '%ls' reported no video modes", devices_[activeDevIdx_].friendlyName.c_str());
             return;
         }
@@ -764,12 +783,13 @@ private:
         syncCaptureStandby();
         if (video_.start(devices_[activeDevIdx_].symbolicLink, modes_[activeModeIdx_])) {
             statusMsg_.clear();
+            noteCaptureSuccess();
             LOGI("capture started: '%ls' mode #%d (%ux%u@%g)",
                  devices_[activeDevIdx_].friendlyName.c_str(), activeModeIdx_,
                  modes_[activeModeIdx_].width, modes_[activeModeIdx_].height,
                  modes_[activeModeIdx_].fps());
         } else {
-            statusMsg_ = video_.lastError();
+            noteCaptureFailure(video_.lastError());
             LOGE("capture start failed: %ls", video_.lastError().c_str());
         }
     }
@@ -841,10 +861,27 @@ private:
             toggleStartWithWindows();
         }
         if (act.refreshDevices) {
+            captureFatal_ = false;
+            captureFailCount_ = 0;
+            ui_.clearFatalError();
             discoverAndStartCapture();
             if (!inTray_ && (!settings_.autoDetectSignal || signalActive_)) {
                 startAudio();
             }
+        }
+        if (act.retryCapture) {
+            LOGI("capture error popup: manual retry");
+            captureFatal_ = false;
+            captureFailCount_ = 0;
+            ui_.clearFatalError();
+            lastReconnectAttemptQpc_ = 0;
+            discoverAndStartCapture();
+            if (!inTray_ && (!settings_.autoDetectSignal || signalActive_)) {
+                startAudio();
+            }
+        }
+        if (act.dismissFatal) {
+            ui_.clearFatalError();
         }
         if (act.videoDeviceChanged && act.newDeviceIndex >= 0 && act.newDeviceIndex < (int)devices_.size()) {
             activeDevIdx_ = act.newDeviceIndex;
@@ -969,6 +1006,10 @@ private:
                 ui_.onMouseUp();
                 return 0;
 
+            case WM_CAPTURECHANGED:
+                ui_.onMouseUp();
+                return 0;
+
             case WM_LBUTTONDBLCLK:
                 if (!ui_.isMenuOpen()) {
                     toggleFullscreen();
@@ -1016,6 +1057,9 @@ private:
                     return 0;
                 }
                 if (wp == 'R') {
+                    captureFatal_ = false;
+                    captureFailCount_ = 0;
+                    ui_.clearFatalError();
                     discoverAndStartCapture();
                     if (!inTray_ && (!settings_.autoDetectSignal || signalActive_)) {
                         startAudio();
@@ -1077,6 +1121,8 @@ private:
     std::vector<CaptureModeInfo> modes_;
     int activeDevIdx_ = -1;
     int activeModeIdx_ = -1;
+    int captureFailCount_ = 0;
+    bool captureFatal_ = false;
 
     int64_t qpcFreq_ = 1;
     int64_t lastMouseMoveQpc_ = 0;
@@ -1093,9 +1139,6 @@ private:
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
-    s2p::log::init();
-    LOGI("Switch2Play starting");
-
     // Ensure only one instance holds the capture card; focus existing instance if launched again
     HANDLE singleMutex = CreateMutexW(nullptr, TRUE, L"Local\\Switch2Play_SingleInstance_Mutex");
     if (singleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1105,6 +1148,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         CloseHandle(singleMutex);
         return 0;
     }
+
+    s2p::log::init();
+    LOGI("Switch2Play v%s starting", s2p::kFullVersion);
 
     int code = 1;
     {

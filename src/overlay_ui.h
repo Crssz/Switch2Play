@@ -29,6 +29,9 @@ struct UiAction {
     bool hideToTray = false;
     bool toggleStartWithWindows = false;
     bool refreshDevices = false;
+    bool resetUsb = false;
+    bool retryCapture = false;
+    bool dismissFatal = false;
     int newDeviceIndex = -1;
     int newModeIndex = -1;
 };
@@ -49,6 +52,13 @@ public:
     bool isMenuOpen() const { return menuOpen_; }
     void setMenuOpen(bool open) { menuOpen_ = open; }
     void toggleMenu() { menuOpen_ = !menuOpen_; }
+
+    // Fatal capture-device error modal (e.g. USB capture link dead). While
+    // set, renderers draw a blocking popup with Retry/Dismiss instead of
+    // leaving the user staring at a frozen window.
+    void setFatalError(const std::wstring& msg) { fatalError_ = msg; }
+    void clearFatalError() { fatalError_.clear(); }
+    bool hasFatalError() const { return !fatalError_.empty(); }
 
     // Mouse interaction (returns true if UI consumed the event)
     bool onMouseMove(float x, float y, bool leftDown, AppSettings& settings, UiAction& outAction);
@@ -179,4 +189,5 @@ private:
     int presetIdx1080p60_ = -1;
     float menuScrollY_ = 0.0f;
     float menuMaxScrollY_ = 0.0f;
+    std::wstring fatalError_;
 };

@@ -74,7 +74,7 @@ private:
     void runNeuralNativeAA(ID3D11ShaderResourceView* inSrv, ID3D11UnorderedAccessView* outUav,
                            bool crispModel, float strength);
     void runArtCnnCore(ID3D11ShaderResourceView* inSrv, float strength);
-    void runArtCnn1x(ID3D11ShaderResourceView* inSrv, ID3D11UnorderedAccessView* outUav, float strength);
+    bool runArtCnn1x(ID3D11ShaderResourceView* inSrv, ID3D11UnorderedAccessView* outUav, float strength);
     bool runArtCnn2x(ID3D11ShaderResourceView* inSrv, GpuTex& out2x);
     void runCmaa2(ID3D11ShaderResourceView* inSrv, ID3D11UnorderedAccessView* outUav);
     void runSmaa(ID3D11ShaderResourceView* inSrv, ID3D11UnorderedAccessView* outUav);

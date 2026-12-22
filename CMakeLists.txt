@@ -1,8 +1,43 @@
 cmake_minimum_required(VERSION 3.22)
-project(Switch2Play LANGUAGES CXX)
+project(Switch2Play VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Version / git commit tracking
+find_package(Git QUIET)
+set(S2P_GIT_HASH "unknown")
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE S2P_GIT_HASH
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" diff-index --quiet HEAD --
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        RESULT_VARIABLE S2P_GIT_DIRTY
+        ERROR_QUIET
+    )
+    if(S2P_GIT_DIRTY)
+        set(S2P_GIT_HASH "${S2P_GIT_HASH}-dirty")
+    endif()
+endif()
+if(NOT S2P_GIT_HASH)
+    set(S2P_GIT_HASH "unknown")
+endif()
+string(TIMESTAMP S2P_BUILD_DATE "%Y-%m-%d" UTC)
+
+set(S2P_VERSION_DEFS
+    S2P_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    S2P_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    S2P_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    S2P_VERSION_STR="${PROJECT_VERSION}"
+    S2P_GIT_HASH="${S2P_GIT_HASH}"
+    S2P_BUILD_DATE="${S2P_BUILD_DATE}"
+)
 
 if(WIN32)
     set(ORT_DML_DIR "${CMAKE_SOURCE_DIR}/third_party/onnxruntime-directml")
@@ -30,6 +65,7 @@ if(WIN32)
         _UNICODE
         NOMINMAX
         WIN32_LEAN_AND_MEAN
+        ${S2P_VERSION_DEFS}
     )
 
     if(MSVC)
@@ -179,6 +215,7 @@ else()
         set(VULKAN_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/third_party/vulkan/include")
     endif()
     target_include_directories(Switch2Play PRIVATE src "${VULKAN_INCLUDE_DIR}")
+    target_compile_definitions(Switch2Play PRIVATE ${S2P_VERSION_DEFS})
     target_compile_options(Switch2Play PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
     target_link_libraries(Switch2Play PRIVATE PkgConfig::S2P_DEPS pthread)
 

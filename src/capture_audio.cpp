@@ -67,12 +67,13 @@ std::vector<AudioDeviceInfo> AudioPassthrough::enumerateCaptureDevices() {
 
 bool AudioPassthrough::start(const std::wstring& preferredCaptureSubstr) {
     stop();
-    lastError_.clear();
+    setLastError(L"");
     activeName_.clear();
+    activeId_.clear();
 
     auto devices = enumerateCaptureDevices();
     if (devices.empty()) {
-        lastError_ = L"No active audio capture endpoints found";
+        setLastError(L"No active audio capture endpoints found");
         return false;
     }
 
@@ -100,26 +101,61 @@ bool AudioPassthrough::start(const std::wstring& preferredCaptureSubstr) {
         }
     }
     if (chosenId.empty()) {
-        lastError_ = L"AVerMedia audio device not found";
+        setLastError(L"AVerMedia audio device not found");
         return false;
     }
 
-    stopRequested_.store(false, std::memory_order_release);
-    running_.store(true, std::memory_order_release);
-    thread_ = std::thread(&AudioPassthrough::workerLoop, this, chosenId);
+    activeId_ = chosenId;
+    wantRunning_ = true;
+    spawnWorker(activeId_);
     return true;
 }
 
+void AudioPassthrough::reapFinished() {
+    if (thread_.joinable() && !workerAlive_.load(std::memory_order_acquire)) {
+        thread_.join();
+    }
+}
+
+void AudioPassthrough::spawnWorker(const std::wstring& captureDeviceId) {
+    reapFinished();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+    stopRequested_.store(false, std::memory_order_release);
+    lastDataMs_.store(0, std::memory_order_relaxed);
+    running_.store(true, std::memory_order_release);
+    workerAlive_.store(true, std::memory_order_release);
+    thread_ = std::thread(&AudioPassthrough::workerLoop, this, captureDeviceId, ++gen_);
+}
+
+void AudioPassthrough::restart() {
+    if (activeId_.empty()) {
+        return;
+    }
+    setLastError(L"");
+    stop();
+    wantRunning_ = true;
+    spawnWorker(activeId_);
+}
+
+void AudioPassthrough::poll() {
+    reapFinished();
+}
+
 void AudioPassthrough::stop() {
-    stopRequested_.store(true, std::memory_order_release);
+    wantRunning_ = false;
+    restartPending_ = false;
+    requestWorkerStop();
     if (thread_.joinable()) {
         thread_.join();
     }
     running_.store(false, std::memory_order_release);
 }
 
-void AudioPassthrough::workerLoop(std::wstring captureDeviceId) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
+    const HRESULT hrCoInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInitialized = SUCCEEDED(hrCoInit);
 
     DWORD taskIdx = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
@@ -142,19 +178,29 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId) {
         if (capEvent) CloseHandle(capEvent);
         if (renEvent) CloseHandle(renEvent);
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-        running_.store(false, std::memory_order_release);
-        CoUninitialize();
+        if (gen_.load(std::memory_order_acquire) == gen) {
+            running_.store(false, std::memory_order_release);
+        }
+        workerAlive_.store(false, std::memory_order_release);
+        if (comInitialized) CoUninitialize();
     };
 
+    if (!capEvent || !renEvent) {
+        setLastError(L"Failed to create WASAPI event handles");
+        cleanup(); return;
+    }
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
+        setLastError(L"Failed to create MMDeviceEnumerator");
         cleanup(); return;
     }
     if (FAILED(enumerator->GetDevice(captureDeviceId.c_str(), &capDev)) ||
         FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &renDev))) {
+        setLastError(L"Failed to open capture or default render audio endpoint");
         cleanup(); return;
     }
     if (FAILED(capDev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(capClient.GetAddressOf()))) ||
         FAILED(renDev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(renClient.GetAddressOf())))) {
+        setLastError(L"Failed to activate WASAPI audio client");
         cleanup(); return;
     }
 
@@ -178,19 +224,26 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId) {
 
     if (FAILED(capClient->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, bufDuration, 0, &fmt.Format, nullptr)) ||
         FAILED(renClient->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, bufDuration, 0, &fmt.Format, nullptr))) {
+        setLastError(L"Failed to initialize WASAPI audio client");
         cleanup(); return;
     }
 
-    capClient->SetEventHandle(capEvent);
-    renClient->SetEventHandle(renEvent);
+    if (FAILED(capClient->SetEventHandle(capEvent)) || FAILED(renClient->SetEventHandle(renEvent))) {
+        setLastError(L"Failed to bind WASAPI event handle");
+        cleanup(); return;
+    }
 
     if (FAILED(capClient->GetService(IID_PPV_ARGS(&capRead))) ||
         FAILED(renClient->GetService(IID_PPV_ARGS(&renWrite)))) {
+        setLastError(L"Failed to acquire WASAPI capture/render service");
         cleanup(); return;
     }
 
     UINT32 renBufFrames = 0;
-    renClient->GetBufferSize(&renBufFrames);
+    if (FAILED(renClient->GetBufferSize(&renBufFrames)) || renBufFrames == 0) {
+        setLastError(L"Failed to query WASAPI render buffer size");
+        cleanup(); return;
+    }
 
     // Pre-fill render buffer with brief silence to start cleanly
     BYTE* initData = nullptr;
@@ -200,8 +253,11 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId) {
     }
 
     if (FAILED(capClient->Start()) || FAILED(renClient->Start())) {
+        setLastError(L"Failed to start WASAPI audio streams");
         cleanup(); return;
     }
+
+    lastDataMs_.store(nowMs(), std::memory_order_relaxed);
 
     // Ring buffer of stereo float pairs (L, R)
     constexpr size_t kMaxRingFrames = 48000 / 10; // 100 ms max capacity
@@ -211,7 +267,7 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId) {
 
     HANDLE handles[2] = { capEvent, renEvent };
 
-    while (!stopRequested_.load(std::memory_order_acquire)) {
+    while (!stopRequested_.load(std::memory_order_acquire) && gen_.load(std::memory_order_acquire) == gen) {
         WaitForMultipleObjects(2, handles, FALSE, 15);
 
         // Drain all available captured packets
@@ -222,11 +278,14 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId) {
             DWORD pktFlags = 0;
             if (FAILED(capRead->GetBuffer(&pData, &numFrames, &pktFlags, nullptr, nullptr))) break;
 
+            if (numFrames > 0) {
+                lastDataMs_.store(nowMs(), std::memory_order_relaxed);
+            }
             bool silent = (pktFlags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
             const float* src = reinterpret_cast<const float*>(pData);
             for (UINT32 i = 0; i < numFrames; ++i) {
-                float l = silent ? 0.0f : src[i * 2 + 0];
-                float r = silent ? 0.0f : src[i * 2 + 1];
+                float l = (silent || !src) ? 0.0f : src[i * 2 + 0];
+                float r = (silent || !src) ? 0.0f : src[i * 2 + 1];
                 ring[rTail * 2 + 0] = l;
                 ring[rTail * 2 + 1] = r;
                 rTail = (rTail + 1) % kMaxRingFrames;

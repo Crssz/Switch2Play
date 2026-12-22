@@ -341,7 +341,7 @@ void cs_fg_interpolate(uint3 dtid : SV_DispatchThreadID) {
 
     // Also evaluate unilateral warps in case of disocclusion
     float3 c0Uni = gFrame0.SampleLevel(gLinearClamp, saturate(uv + t * v10 * invSize), 0).rgb;
-    float3 c1Uni = gFrame1.SampleLevel(gLinearClamp, saturate(uv - (1.0 - t) * v01 * invSize), 0).rgb;
+    float3 c1Uni = gFrame1.SampleLevel(gLinearClamp, saturate(uv + (1.0 - t) * v01 * invSize), 0).rgb;
 
     // Occlusion weights: lower error = higher trust
     float trust0 = exp(-0.35 * errFwd);

@@ -9,14 +9,18 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
 namespace {
 
 struct EnumContext {
-    pa_threaded_mainloop* ml = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    pa_context_state_t state = PA_CONTEXT_UNCONNECTED;
     std::vector<AudioDeviceInfo> devices;
     bool done = false;
 };
@@ -24,8 +28,11 @@ struct EnumContext {
 void SourceInfoCb(pa_context*, const pa_source_info* info, int eol, void* userdata) {
     auto* ctx = static_cast<EnumContext*>(userdata);
     if (eol > 0 || !info) {
-        ctx->done = true;
-        pa_threaded_mainloop_signal(ctx->ml, 0);
+        {
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            ctx->done = true;
+        }
+        ctx->cv.notify_all();
         return;
     }
     // Skip output monitor sources so we only list real hardware capture inputs
@@ -38,14 +45,19 @@ void SourceInfoCb(pa_context*, const pa_source_info* info, int eol, void* userda
         ? info->description
         : (info->name ? info->name : "Audio Source");
     dev.friendlyName = s2p::Utf8ToWide(desc);
+    std::lock_guard<std::mutex> lk(ctx->mu);
     ctx->devices.push_back(std::move(dev));
 }
 
 void ContextStateCb(pa_context* c, void* userdata) {
-    auto* ml = static_cast<pa_threaded_mainloop*>(userdata);
+    auto* ctx = static_cast<EnumContext*>(userdata);
     pa_context_state_t st = pa_context_get_state(c);
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->state = st;
+    }
     if (st == PA_CONTEXT_READY || st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) {
-        pa_threaded_mainloop_signal(ml, 0);
+        ctx->cv.notify_all();
     }
 }
 
@@ -62,42 +74,106 @@ bool sleepUntilStop(const std::atomic<bool>& stopFlag, int ms) {
 
 } // namespace
 
-AudioPassthrough::AudioPassthrough() = default;
+struct AudioPassthrough::SharedState {
+    std::atomic<bool> running{false};
+    std::atomic<bool> stopRequested{false};
+    std::atomic<bool> workerAlive{false};
+    std::atomic<int64_t> lastDataMs{0};
+    std::atomic<uint32_t> gen{0};
+    std::atomic<bool> muted{false};
+    std::atomic<float> volume{1.0f};
+    mutable std::mutex errMutex;
+    std::wstring lastError;
+
+    void setLastError(std::wstring err) {
+        std::lock_guard<std::mutex> lk(errMutex);
+        lastError = std::move(err);
+    }
+    std::wstring getLastError() const {
+        std::lock_guard<std::mutex> lk(errMutex);
+        return lastError;
+    }
+};
+
+AudioPassthrough::AudioPassthrough() : state_(std::make_shared<SharedState>()) {}
 
 AudioPassthrough::~AudioPassthrough() {
     stop();
     // Bounded wait for a worker blocked in pa_simple_read. If it still has
-    // not exited, detaching is the only remaining option; by this point the
-    // object has been a long-lived app member and the process is exiting.
-    for (int i = 0; i < 200 && workerAlive_.load(std::memory_order_acquire); ++i) {
+    // not exited, detaching is safe because workerLoop holds a shared_ptr
+    // to SharedState rather than raw `this`.
+    for (int i = 0; i < 200 && state_->workerAlive.load(std::memory_order_acquire); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     reapFinished();
-    if (thread_.joinable()) thread_.detach();
+    if (thread_.joinable()) {
+        LOGW("AudioPassthrough::~AudioPassthrough() timed out waiting for worker (2000 ms); detaching");
+        thread_.detach();
+    }
+}
+
+bool AudioPassthrough::isRunning() const {
+    return state_->running.load(std::memory_order_acquire);
+}
+
+void AudioPassthrough::setMuted(bool m) {
+    state_->muted.store(m, std::memory_order_relaxed);
+}
+
+bool AudioPassthrough::isMuted() const {
+    return state_->muted.load(std::memory_order_relaxed);
+}
+
+void AudioPassthrough::setVolume(float v) {
+    state_->volume.store(v, std::memory_order_relaxed);
+}
+
+float AudioPassthrough::volume() const {
+    return state_->volume.load(std::memory_order_relaxed);
+}
+
+std::wstring AudioPassthrough::lastError() const {
+    return state_->getLastError();
+}
+
+bool AudioPassthrough::isStalled(int64_t thresholdMs) const {
+    if (!state_->running.load(std::memory_order_acquire)) return false;
+    const int64_t last = state_->lastDataMs.load(std::memory_order_relaxed);
+    if (last == 0) return false;
+    return nowMs() - last > thresholdMs;
+}
+
+void AudioPassthrough::setLastError(std::wstring err) {
+    state_->setLastError(std::move(err));
+}
+
+void AudioPassthrough::requestWorkerStop() {
+    ++state_->gen;
+    state_->stopRequested.store(true, std::memory_order_release);
 }
 
 void AudioPassthrough::reapFinished() {
-    if (thread_.joinable() && !workerAlive_.load(std::memory_order_acquire)) {
+    if (thread_.joinable() && !state_->workerAlive.load(std::memory_order_acquire)) {
         thread_.join();
     }
 }
 
 void AudioPassthrough::spawnWorker(const std::wstring& captureDeviceId) {
     reapFinished();
-    if (workerAlive_.load(std::memory_order_acquire)) {
+    if (state_->workerAlive.load(std::memory_order_acquire)) {
         restartPending_ = true;
         return;
     }
-    stopRequested_.store(false, std::memory_order_release);
-    running_.store(true, std::memory_order_release);
-    workerAlive_.store(true, std::memory_order_release);
-    thread_ = std::thread(&AudioPassthrough::workerLoop, this, captureDeviceId, ++gen_);
+    state_->stopRequested.store(false, std::memory_order_release);
+    state_->running.store(true, std::memory_order_release);
+    state_->workerAlive.store(true, std::memory_order_release);
+    thread_ = std::thread(&AudioPassthrough::workerLoop, state_, captureDeviceId, ++state_->gen);
 }
 
 void AudioPassthrough::poll() {
     reapFinished();
     if (restartPending_ && wantRunning_ &&
-        !workerAlive_.load(std::memory_order_acquire)) {
+        !state_->workerAlive.load(std::memory_order_acquire)) {
         restartPending_ = false;
         spawnWorker(activeId_);
     }
@@ -115,51 +191,81 @@ std::vector<AudioDeviceInfo> AudioPassthrough::enumerateCaptureDevices() {
         return out;
     }
 
-    pa_context_set_state_callback(ctx, ContextStateCb, ml);
+    EnumContext ectx{};
+    pa_context_set_state_callback(ctx, ContextStateCb, &ectx);
     if (pa_context_connect(ctx, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
+        pa_context_set_state_callback(ctx, nullptr, nullptr);
         pa_context_unref(ctx);
         pa_threaded_mainloop_free(ml);
         return out;
     }
 
     if (pa_threaded_mainloop_start(ml) < 0) {
+        pa_context_set_state_callback(ctx, nullptr, nullptr);
         pa_context_disconnect(ctx);
         pa_context_unref(ctx);
         pa_threaded_mainloop_free(ml);
         return out;
     }
 
-    pa_threaded_mainloop_lock(ml);
-    for (;;) {
-        pa_context_state_t st = pa_context_get_state(ctx);
-        if (st == PA_CONTEXT_READY) break;
-        if (!PA_CONTEXT_IS_GOOD(st)) {
-            pa_threaded_mainloop_unlock(ml);
-            pa_threaded_mainloop_stop(ml);
-            pa_context_disconnect(ctx);
-            pa_context_unref(ctx);
-            pa_threaded_mainloop_free(ml);
+    constexpr auto kEnumTimeout = std::chrono::milliseconds(3000);
+    const auto deadline = std::chrono::steady_clock::now() + kEnumTimeout;
+
+    auto cleanup = [&](pa_operation* op) {
+        pa_threaded_mainloop_lock(ml);
+        if (op) {
+            pa_operation_cancel(op);
+            pa_operation_unref(op);
+        }
+        pa_context_set_state_callback(ctx, nullptr, nullptr);
+        pa_threaded_mainloop_unlock(ml);
+        pa_threaded_mainloop_stop(ml);
+        pa_context_disconnect(ctx);
+        pa_context_unref(ctx);
+        pa_threaded_mainloop_free(ml);
+    };
+
+    {
+        pa_threaded_mainloop_lock(ml);
+        {
+            std::lock_guard<std::mutex> initLk(ectx.mu);
+            ectx.state = pa_context_get_state(ctx);
+        }
+        pa_threaded_mainloop_unlock(ml);
+
+        std::unique_lock<std::mutex> lk(ectx.mu);
+        bool ready = ectx.cv.wait_until(lk, deadline, [&]() {
+            return ectx.state == PA_CONTEXT_READY || !PA_CONTEXT_IS_GOOD(ectx.state);
+        });
+        if (!ready) {
+            LOGE("PulseAudio enumerateCaptureDevices timed out waiting for context ready (3000 ms)");
+            lk.unlock();
+            cleanup(nullptr);
             return out;
         }
-        pa_threaded_mainloop_wait(ml);
-    }
-
-    EnumContext ectx{};
-    ectx.ml = ml;
-    pa_operation* op = pa_context_get_source_info_list(ctx, SourceInfoCb, &ectx);
-    if (op) {
-        while (!ectx.done) {
-            pa_threaded_mainloop_wait(ml);
+        if (ectx.state != PA_CONTEXT_READY) {
+            lk.unlock();
+            cleanup(nullptr);
+            return out;
         }
-        pa_operation_unref(op);
     }
-    out = std::move(ectx.devices);
-    pa_threaded_mainloop_unlock(ml);
 
-    pa_threaded_mainloop_stop(ml);
-    pa_context_disconnect(ctx);
-    pa_context_unref(ctx);
-    pa_threaded_mainloop_free(ml);
+    pa_threaded_mainloop_lock(ml);
+    pa_operation* op = pa_context_get_source_info_list(ctx, SourceInfoCb, &ectx);
+    pa_threaded_mainloop_unlock(ml);
+    if (op) {
+        std::unique_lock<std::mutex> lk(ectx.mu);
+        bool finished = ectx.cv.wait_until(lk, deadline, [&]() {
+            return ectx.done || !PA_CONTEXT_IS_GOOD(ectx.state);
+        });
+        if (!finished) {
+            LOGE("PulseAudio enumerateCaptureDevices timed out waiting for source list (3000 ms)");
+        }
+        out = std::move(ectx.devices);
+        lk.unlock();
+    }
+
+    cleanup(op);
     return out;
 }
 
@@ -198,7 +304,7 @@ bool AudioPassthrough::start(const std::wstring& preferredCaptureSubstr) {
     wantRunning_ = true;
     // If the previous worker is still alive, poll() spawns this one once it
     // exits; never run two workers (or detach one) at the same time.
-    if (workerAlive_.load(std::memory_order_acquire)) {
+    if (state_->workerAlive.load(std::memory_order_acquire)) {
         restartPending_ = true;
     } else {
         spawnWorker(activeId_);
@@ -209,11 +315,11 @@ bool AudioPassthrough::start(const std::wstring& preferredCaptureSubstr) {
 void AudioPassthrough::restart() {
     wantRunning_ = true;
     setLastError(L"");
-    if (workerAlive_.load(std::memory_order_acquire)) {
+    if (state_->workerAlive.load(std::memory_order_acquire)) {
         // Old worker may be stuck in pa_simple_read. Ask it to exit and let
         // poll() spawn the replacement after it does; spawning now would
-        // either detach it (use-after-free on this object, unbounded blocked
-        // threads) or run two workers racing on lastError_.
+        // either detach it (unbounded blocked threads) or run two workers
+        // racing on lastError.
         if (!restartPending_) {
             requestWorkerStop();
             restartPending_ = true;
@@ -231,10 +337,10 @@ void AudioPassthrough::stop() {
     // so only reap it once it has exited (poll() does this every frame);
     // the thread stays joinable and owned, never detached while running.
     reapFinished();
-    running_.store(false, std::memory_order_release);
+    state_->running.store(false, std::memory_order_release);
 }
 
-void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
+void AudioPassthrough::workerLoop(std::shared_ptr<SharedState> state, std::wstring captureDeviceId, uint32_t gen) {
     std::string srcId = s2p::WideToUtf8(captureDeviceId);
 
     pa_sample_spec ss{};
@@ -261,8 +367,9 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
     // pa_simple streams bind to the device they were opened on and do not
     // follow a replacement: unplug/replug of headphones (default sink dies)
     // or suspend/resume kills them. Reopen with backoff instead of exiting.
-    while (!stopRequested_.load(std::memory_order_acquire) && gen_.load(std::memory_order_acquire) == gen) {
+    while (!state->stopRequested.load(std::memory_order_acquire) && state->gen.load(std::memory_order_acquire) == gen) {
         int err = 0;
+        const auto openStart = std::chrono::steady_clock::now();
         pa_simple* cap = pa_simple_new(
             nullptr, "Switch2Play", PA_STREAM_RECORD,
             srcId.empty() ? nullptr : srcId.c_str(),
@@ -273,17 +380,23 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
                 nullptr, "Switch2Play", PA_STREAM_PLAYBACK,
                 nullptr, "Switch2Play Audio Output", &ss, nullptr, &playAttr, &err);
         }
+        const int64_t openMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - openStart).count();
+        if (openMs >= 1000) {
+            LOGW("pa_simple_new took %lld ms (PulseAudio/PipeWire slow or recovering)", (long long)openMs);
+        }
         if (!cap || !play) {
             if (cap) pa_simple_free(cap);
             if (play) pa_simple_free(play);
-            setLastError(L"Audio stream open failed: " + s2p::Utf8ToWide(pa_strerror(err)));
-            LOGW("%s (retrying in %d ms)", s2p::WideToUtf8(lastError()).c_str(), backoffMs);
-            if (!sleepUntilStop(stopRequested_, backoffMs)) break;
+            std::wstring msg = L"Audio stream open failed: " + s2p::Utf8ToWide(pa_strerror(err));
+            state->setLastError(msg);
+            LOGW("%s (retrying in %d ms)", s2p::WideToUtf8(msg).c_str(), backoffMs);
+            if (!sleepUntilStop(state->stopRequested, backoffMs)) break;
             backoffMs = std::min(backoffMs * 2, 2000);
             continue;
         }
         backoffMs = 250;
-        lastDataMs_.store(nowMs(), std::memory_order_relaxed);
+        state->lastDataMs.store(nowMs(), std::memory_order_relaxed);
 
         // One block is 5 ms, so a read/write taking >> that means the device
         // stalled: Bluetooth multipoint headsets suspend/vanish their A2DP
@@ -296,22 +409,23 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
         uint32_t blocksSinceLatencyCheck = 0;
         pa_usec_t prevLatency = 0;
         bool streamDead = false;
-        while (!stopRequested_.load(std::memory_order_acquire) && gen_.load(std::memory_order_acquire) == gen && !streamDead) {
+        while (!state->stopRequested.load(std::memory_order_acquire) && state->gen.load(std::memory_order_acquire) == gen && !streamDead) {
             const auto readStart = std::chrono::steady_clock::now();
             int readRc = pa_simple_read(cap, buf.data(), buf.size() * sizeof(float), &err);
             const auto writeStart = std::chrono::steady_clock::now();
             int64_t readMs = std::chrono::duration_cast<std::chrono::milliseconds>(writeStart - readStart).count();
             if (readRc < 0) {
-                setLastError(L"Audio read error: " + s2p::Utf8ToWide(pa_strerror(err)));
-                LOGE("%s", s2p::WideToUtf8(lastError()).c_str());
+                std::wstring msg = L"Audio read error: " + s2p::Utf8ToWide(pa_strerror(err));
+                state->setLastError(msg);
+                LOGE("%s", s2p::WideToUtf8(msg).c_str());
                 streamDead = true;
             } else if (readMs > kStallMs) {
                 LOGW("audio capture stalled (%lld ms), resyncing", (long long)readMs);
                 streamDead = true;
             } else {
-                lastDataMs_.store(nowMs(), std::memory_order_relaxed);
-                const bool muted = muted_.load(std::memory_order_relaxed);
-                const float vol = volume_.load(std::memory_order_relaxed);
+                state->lastDataMs.store(nowMs(), std::memory_order_relaxed);
+                const bool muted = state->muted.load(std::memory_order_relaxed);
+                const float vol = state->volume.load(std::memory_order_relaxed);
                 if (muted || vol <= 0.0001f) {
                     std::memset(buf.data(), 0, buf.size() * sizeof(float));
                 } else if (std::abs(vol - 1.0f) > 0.001f) {
@@ -321,8 +435,9 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
                 }
 
                 if (pa_simple_write(play, buf.data(), buf.size() * sizeof(float), &err) < 0) {
-                    setLastError(L"Audio playback error: " + s2p::Utf8ToWide(pa_strerror(err)));
-                    LOGE("%s", s2p::WideToUtf8(lastError()).c_str());
+                    std::wstring msg = L"Audio playback error: " + s2p::Utf8ToWide(pa_strerror(err));
+                    state->setLastError(msg);
+                    LOGE("%s", s2p::WideToUtf8(msg).c_str());
                     streamDead = true;
                 } else {
                     int64_t writeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -359,20 +474,26 @@ void AudioPassthrough::workerLoop(std::wstring captureDeviceId, uint32_t gen) {
         if (!streamDead) {
             // Draining a terminated stream can block forever; only flush on
             // a clean stop.
+            const auto flushStart = std::chrono::steady_clock::now();
             pa_simple_flush(play, nullptr);
+            const int64_t flushMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - flushStart).count();
+            if (flushMs >= 500) {
+                LOGW("pa_simple_flush took %lld ms", (long long)flushMs);
+            }
         }
         pa_simple_free(play);
         pa_simple_free(cap);
 
-        if (streamDead && !stopRequested_.load(std::memory_order_acquire)) {
+        if (streamDead && !state->stopRequested.load(std::memory_order_acquire)) {
             LOGW("audio stream died, reopening in %d ms", backoffMs);
-            if (!sleepUntilStop(stopRequested_, backoffMs)) break;
+            if (!sleepUntilStop(state->stopRequested, backoffMs)) break;
             backoffMs = std::min(backoffMs * 2, 2000);
         }
     }
-    if (gen_.load(std::memory_order_acquire) == gen) {
-        running_.store(false, std::memory_order_release);
+    if (state->gen.load(std::memory_order_acquire) == gen) {
+        state->running.store(false, std::memory_order_release);
     }
-    // Last member access: poll()/stop() join only after this store.
-    workerAlive_.store(false, std::memory_order_release);
+    // Last state update: poll()/stop() join only after this store.
+    state->workerAlive.store(false, std::memory_order_release);
 }

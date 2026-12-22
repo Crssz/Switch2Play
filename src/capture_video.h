@@ -83,6 +83,7 @@ public:
 
     bool start(const std::wstring& symbolicLink, const CaptureModeInfo& mode);
     void stop();
+#ifdef _WIN32
     bool isRunning() const { return running_.load(std::memory_order_acquire); }
 
     // Standby mode skips full-frame copies when no picture signal is present (probes ~5x/sec at ~0% CPU)
@@ -98,10 +99,31 @@ public:
     bool latestFrameHasPicture() const { return latestHasPicture_.load(std::memory_order_acquire); }
     int64_t lastSampleQpc() const { return lastSampleQpcAtomic_.load(std::memory_order_acquire); }
     int64_t lastPictureQpc() const { return lastPictureQpc_.load(std::memory_order_acquire); }
+#else
+    bool isRunning() const;
+
+    // Standby mode skips full-frame copies when no picture signal is present (probes ~5x/sec at ~0% CPU)
+    void setStandbyMode(bool standby);
+    bool isStandbyMode() const;
+
+    // Copies the latest frame if sequence > lastSeq. Returns true if a new frame was copied.
+    bool acquireLatestFrame(uint64_t lastSeq, CapturedFrame& outFrame);
+
+    uint64_t latestSequence() const;
+    double measuredFps() const;
+    double smoothedIntervalSec() const;
+    bool latestFrameHasPicture() const;
+    int64_t lastSampleQpc() const;
+    int64_t lastPictureQpc() const;
+#endif
     CaptureModeInfo activeMode() const;
     std::wstring lastError() const;
 
 private:
+    // Join the capture thread only if its worker already exited.
+    // Non-blocking; returns true when no worker is alive.
+    bool TryReapWorker();
+
 #ifdef _WIN32
     class ReaderCallback;
     friend class ReaderCallback;

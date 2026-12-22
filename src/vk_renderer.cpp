@@ -1,5 +1,6 @@
 #include "vk_renderer.h"
 #include "log.h"
+#include "version.h"
 #include "platform_utils.h"
 
 #include <SDL3/SDL_vulkan.h>
@@ -239,7 +240,7 @@ bool VkRenderer::createInstanceAndDevice(SDL_Window* window) {
 
     VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     appInfo.pApplicationName = "Switch2Play";
-    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+    appInfo.applicationVersion = VK_MAKE_VERSION(s2p::kVersionMajor, s2p::kVersionMinor, s2p::kVersionPatch);
     appInfo.pEngineName = "Switch2Play";
     appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
     appInfo.apiVersion = VK_API_VERSION_1_2;
@@ -474,6 +475,14 @@ bool VkRenderer::createSwapchain(uint32_t width, uint32_t height, VkPresentModeK
     }
     activePresentMode_ = desiredMode;
 
+    if (renderPass_ != VK_NULL_HANDLE && renderPassFormat_ != swapFormat_) {
+        if (pPresent_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pPresent_, nullptr); pPresent_ = VK_NULL_HANDLE; }
+        if (pOverlay_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pOverlay_, nullptr); pOverlay_ = VK_NULL_HANDLE; }
+        vkDestroyRenderPass(device_, renderPass_, nullptr);
+        renderPass_ = VK_NULL_HANDLE;
+        renderPassFormat_ = VK_FORMAT_UNDEFINED;
+    }
+
     if (renderPass_ == VK_NULL_HANDLE) {
         VkAttachmentDescription att{};
         att.format = swapFormat_;
@@ -507,6 +516,13 @@ bool VkRenderer::createSwapchain(uint32_t width, uint32_t height, VkPresentModeK
         rpci.pDependencies = &dep;
         if (vkCreateRenderPass(device_, &rpci, nullptr, &renderPass_) != VK_SUCCESS) {
             return false;
+        }
+        renderPassFormat_ = swapFormat_;
+
+        if (!spvDir_.empty() && (pPresent_ == VK_NULL_HANDLE || pOverlay_ == VK_NULL_HANDLE)) {
+            if (!createGraphicsPipelines(spvDir_)) {
+                return false;
+            }
         }
     }
 
@@ -684,6 +700,7 @@ bool VkRenderer::loadShaders(const std::wstring& shaderDir) {
         if (std::filesystem::exists("shaders_spv/cs_convert_input.spv")) spvDir = "shaders_spv";
         else if (std::filesystem::exists("build/shaders_spv/cs_convert_input.spv")) spvDir = "build/shaders_spv";
     }
+    spvDir_ = spvDir;
 
     auto load = [&](const char* name, VkPipeline& out) {
         return createComputePipeline(spvDir + "/" + name + ".spv", name, out);
@@ -871,8 +888,17 @@ bool VkRenderer::initialize(SDL_Window* window, uint32_t width, uint32_t height,
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &ingestCmdBuf_;
-        vkQueueSubmit(queue_, 1, &si, ingestFence_);
-        vkWaitForFences(device_, 1, &ingestFence_, VK_TRUE, UINT64_MAX);
+        VkResult subRes = vkQueueSubmit(queue_, 1, &si, ingestFence_);
+        if (subRes != VK_SUCCESS) {
+            LOGE("vkQueueSubmit failed (%d) during init dummy transition", static_cast<int>(subRes));
+            if (subRes == VK_ERROR_DEVICE_LOST) deviceLost_ = true;
+            lastError_ = L"Vulkan init queue submit failed";
+            return false;
+        }
+        if (!waitFence(ingestFence_, "init dummy transition")) {
+            lastError_ = L"Vulkan init fence wait failed";
+            return false;
+        }
     }
 
     dmlAi_.initialize(modelsDir);
@@ -882,7 +908,7 @@ bool VkRenderer::initialize(SDL_Window* window, uint32_t width, uint32_t height,
 
 void VkRenderer::shutdown() {
     if (device_ != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device_);
+        waitDeviceIdle("shutdown");
     }
     dmlAi_.shutdown();
 
@@ -973,6 +999,7 @@ void VkRenderer::shutdown() {
         destroySwapchain();
         if (renderPass_ != VK_NULL_HANDLE) vkDestroyRenderPass(device_, renderPass_, nullptr);
         renderPass_ = VK_NULL_HANDLE;
+        renderPassFormat_ = VK_FORMAT_UNDEFINED;
 
         if (linearClamp_ != VK_NULL_HANDLE) vkDestroySampler(device_, linearClamp_, nullptr);
         if (pointClamp_ != VK_NULL_HANDLE) vkDestroySampler(device_, pointClamp_, nullptr);
@@ -1003,10 +1030,53 @@ void VkRenderer::resize(uint32_t width, uint32_t height) {
     }
 }
 
+bool VkRenderer::waitFence(VkFence fence, const char* label, uint64_t timeoutNs) {
+    if (device_ == VK_NULL_HANDLE || fence == VK_NULL_HANDLE) return false;
+    VkResult res = vkWaitForFences(device_, 1, &fence, VK_TRUE, timeoutNs);
+    if (res == VK_SUCCESS) return true;
+    if (res == VK_TIMEOUT) {
+        LOGW("vkWaitForFences timed out after %llums (%s)",
+             static_cast<unsigned long long>(timeoutNs / 1000000ULL), label);
+        return false;
+    }
+    LOGE("vkWaitForFences failed (%d) (%s)", static_cast<int>(res), label);
+    if (res == VK_ERROR_DEVICE_LOST) {
+        deviceLost_ = true;
+        lastError_ = L"Vulkan device lost";
+    }
+    return false;
+}
+
+bool VkRenderer::waitDeviceIdle(const char* label) {
+    if (device_ == VK_NULL_HANDLE) return false;
+    VkResult res = vkDeviceWaitIdle(device_);
+    if (res == VK_SUCCESS) return true;
+    LOGE("vkDeviceWaitIdle failed (%d) (%s)", static_cast<int>(res), label);
+    if (res == VK_ERROR_DEVICE_LOST) {
+        deviceLost_ = true;
+        lastError_ = L"Vulkan device lost";
+    }
+    return false;
+}
+
+void VkRenderer::beginUboSlot(int slot) {
+    if (slot >= 0 && slot < kMaxFramesInFlight) {
+        uboSlotBase_ = static_cast<size_t>(slot) * kUboFrameSlotSize;
+        uboSlotLimit_ = uboSlotBase_ + kUboFrameSlotSize;
+    } else {
+        uboSlotBase_ = kUboIngestSlotOffset;
+        uboSlotLimit_ = kUboTotalSize;
+    }
+    uboOffset_ = uboSlotBase_;
+}
+
 uint32_t VkRenderer::pushUbo(const void* data, size_t size) {
     size_t aligned = ((size + uboAlign_ - 1) / uboAlign_) * uboAlign_;
-    if (uboOffset_ + aligned > uboSize_) {
-        uboOffset_ = 0;
+    if (uboOffset_ + aligned > uboSlotLimit_) {
+        LOGW("VkRenderer UBO slot exhausted (%zu + %zu > %zu); waiting for device idle",
+             uboOffset_ - uboSlotBase_, aligned, uboSlotLimit_ - uboSlotBase_);
+        waitDeviceIdle("pushUbo slot exhaustion");
+        uboOffset_ = uboSlotBase_;
     }
     uint32_t off = static_cast<uint32_t>(uboOffset_);
     std::memcpy(static_cast<uint8_t*>(uboMapped_) + off, data, size);
@@ -1173,7 +1243,7 @@ bool VkRenderer::ensureInputResources(uint32_t w, uint32_t h, CapturePixelFormat
     if ((needRawStaging && rawStagingBuf_ != VK_NULL_HANDLE) ||
         (needRawTex && rawTex_.image != VK_NULL_HANDLE) ||
         (needPipelineTex && rawRgba_.image != VK_NULL_HANDLE)) {
-        vkDeviceWaitIdle(device_);
+        if (!waitDeviceIdle("ensureInputResources")) return false;
     }
 
     if (needRawStaging) {
@@ -1206,6 +1276,7 @@ bool VkRenderer::ensureInputResources(uint32_t w, uint32_t h, CapturePixelFormat
     frameCount_ = 0;
     fgComputedForCurrent_ = false;
     flowComputedForCurrent_ = false;
+    flowFrames_ = 0;
     taaResetPending_ = true;
 
     artConv0_.reset(device_);
@@ -1267,7 +1338,7 @@ bool VkRenderer::ensureOutputResources(uint32_t outW, uint32_t outH) {
         return true;
     }
     if (scaledTex_.image != VK_NULL_HANDLE || rcasTex_.image != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device_);
+        if (!waitDeviceIdle("ensureOutputResources")) return false;
     }
     outW_ = targetW;
     outH_ = targetH;
@@ -1283,7 +1354,7 @@ bool VkRenderer::ensureOverlayResources(uint32_t w, uint32_t h) {
     uint32_t th = std::max(h, 16u);
     if (!overlayTex_.image || overlayTex_.w != tw || overlayTex_.h != th) {
         if (overlayTex_.image != VK_NULL_HANDLE) {
-            vkDeviceWaitIdle(device_);
+            if (!waitDeviceIdle("ensureOverlayResources")) return false;
         }
         if (!createTex(tw, th, VK_FORMAT_B8G8R8A8_UNORM, false, true, overlayTex_)) return false;
     }
@@ -1503,7 +1574,8 @@ void VkRenderer::runOpticalFlowPyramid(VkCommandBuffer cmd, const AppSettings& s
                         DivUp(fgLuma_[curr][lvl].w, 16), DivUp(fgLuma_[curr][lvl].h, 16));
     }
 
-    if (frameCount_ < 2) {
+    flowFrames_++;
+    if (flowFrames_ < 2) {
         flowComputedForCurrent_ = false;
         return;
     }
@@ -1650,9 +1722,12 @@ void VkRenderer::runFrameGenInterpolate(VkCommandBuffer cmd, const AppSettings& 
 }
 
 void VkRenderer::ingestCapturedFrame(const CapturedFrame& frame, const AppSettings& settings) {
-    if (device_ == VK_NULL_HANDLE || frame.data.empty() || frame.width == 0 || frame.height == 0) return;
+    if (device_ == VK_NULL_HANDLE || deviceLost_ || frame.data.empty() || frame.width == 0 || frame.height == 0) return;
 
-    vkWaitForFences(device_, 1, &ingestFence_, VK_TRUE, UINT64_MAX);
+    if (!waitFence(ingestFence_, "ingestCapturedFrame")) {
+        return;
+    }
+    beginUboSlot(kMaxFramesInFlight);
 
     if (ingestSubmitted_ && tsQueryPool_ != VK_NULL_HANDLE && tsQueryReady_) {
         uint64_t ts[2]{};
@@ -1792,6 +1867,8 @@ void VkRenderer::ingestCapturedFrame(const CapturedFrame& frame, const AppSettin
     const bool wantTaa = settings.temporalAAEnabled && settings.taaStrength > 0.005f;
     if (wantTaa || settings.frameGenEnabled) {
         runOpticalFlowPyramid(ingestCmdBuf_, settings);
+    } else {
+        flowFrames_ = 0;
     }
 
     if (wantTaa) {
@@ -1820,8 +1897,15 @@ void VkRenderer::ingestCapturedFrame(const CapturedFrame& frame, const AppSettin
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &ingestCmdBuf_;
-    if (vkQueueSubmit(queue_, 1, &si, ingestFence_) == VK_SUCCESS) {
+    VkResult subRes = vkQueueSubmit(queue_, 1, &si, ingestFence_);
+    if (subRes == VK_SUCCESS) {
         ingestSubmitted_ = true;
+    } else {
+        LOGE("vkQueueSubmit failed (%d) in ingestCapturedFrame", static_cast<int>(subRes));
+        if (subRes == VK_ERROR_DEVICE_LOST) {
+            deviceLost_ = true;
+            lastError_ = L"Vulkan device lost";
+        }
     }
 }
 
@@ -1873,28 +1957,47 @@ void VkRenderer::computeDstRect(const AppSettings& settings, float outRect[4],
 bool VkRenderer::renderAndPresent(bool useInterpolated, const AppSettings& settings,
                                   const uint8_t* overlayBgra, uint32_t overlayW, uint32_t overlayH,
                                   bool allowTearing, bool vsync) {
-    if (device_ == VK_NULL_HANDLE || swapchain_ == VK_NULL_HANDLE) return false;
+    if (device_ == VK_NULL_HANDLE || deviceLost_) return false;
 
     VkPresentModeKHR desiredMode = choosePresentMode(allowTearing, vsync);
-    if (pendingResize_ || desiredMode != activePresentMode_) {
-        vkDeviceWaitIdle(device_);
+    if (swapchain_ == VK_NULL_HANDLE || pendingResize_ || desiredMode != activePresentMode_) {
+        if (!waitDeviceIdle("swapchain recreate")) return false;
         destroySwapchain();
-        if (!createSwapchain(winW_, winH_, desiredMode)) return false;
+        if (!createSwapchain(winW_, winH_, desiredMode)) {
+            pendingResize_ = true;
+            return false;
+        }
         pendingResize_ = false;
     }
 
     FrameSync& f = frames_[curFrame_];
-    vkWaitForFences(device_, 1, &f.inFlight, VK_TRUE, UINT64_MAX);
+    if (!waitFence(f.inFlight, "renderAndPresent frame fence")) {
+        return false;
+    }
+    beginUboSlot(curFrame_);
 
     uint32_t imgIdx = 0;
-    VkResult acq = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, f.imageAvailable, VK_NULL_HANDLE, &imgIdx);
+    VkResult acq = vkAcquireNextImageKHR(device_, swapchain_, kAcquireTimeoutNs, f.imageAvailable, VK_NULL_HANDLE, &imgIdx);
+    if (acq == VK_TIMEOUT || acq == VK_NOT_READY) {
+        LOGW("vkAcquireNextImageKHR timed out (%d); skipping frame", static_cast<int>(acq));
+        return false;
+    }
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
-        vkDeviceWaitIdle(device_);
+        if (!waitDeviceIdle("swapchain OUT_OF_DATE")) return false;
         destroySwapchain();
-        createSwapchain(winW_, winH_, desiredMode);
+        if (!createSwapchain(winW_, winH_, desiredMode)) {
+            pendingResize_ = true;
+        } else {
+            pendingResize_ = false;
+        }
         return false;
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+        LOGE("vkAcquireNextImageKHR failed (%d)", static_cast<int>(acq));
+        if (acq == VK_ERROR_DEVICE_LOST) {
+            deviceLost_ = true;
+            lastError_ = L"Vulkan device lost";
+        }
         return false;
     }
 
@@ -1983,9 +2086,18 @@ bool VkRenderer::renderAndPresent(bool useInterpolated, const AppSettings& setti
         size_t bytes = static_cast<size_t>(overlayW) * overlayH * 4;
         std::memcpy(f.overlayStagingMapped, overlayBgra, bytes);
 
+        VkPipelineStageFlags ovSrcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        VkAccessFlags ovSrcAccess = 0;
+        if (overlayTex_.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            ovSrcStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            ovSrcAccess = VK_ACCESS_SHADER_READ_BIT;
+        } else if (overlayTex_.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+            ovSrcStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            ovSrcAccess = VK_ACCESS_TRANSFER_WRITE_BIT;
+        }
         transitionImage(cmd, overlayTex_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        0, VK_ACCESS_TRANSFER_WRITE_BIT);
+                        ovSrcStage, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        ovSrcAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {overlayW, overlayH, 1};
@@ -2081,7 +2193,13 @@ bool VkRenderer::renderAndPresent(bool useInterpolated, const AppSettings& setti
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &renderFinishedSems_[imgIdx];
 
-    if (vkQueueSubmit(queue_, 1, &si, f.inFlight) != VK_SUCCESS) {
+    VkResult subRes = vkQueueSubmit(queue_, 1, &si, f.inFlight);
+    if (subRes != VK_SUCCESS) {
+        LOGE("vkQueueSubmit failed (%d) in renderAndPresent", static_cast<int>(subRes));
+        if (subRes == VK_ERROR_DEVICE_LOST) {
+            deviceLost_ = true;
+            lastError_ = L"Vulkan device lost";
+        }
         return false;
     }
 
@@ -2094,6 +2212,12 @@ bool VkRenderer::renderAndPresent(bool useInterpolated, const AppSettings& setti
     VkResult pres = vkQueuePresentKHR(queue_, &pi);
     if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
         pendingResize_ = true;
+    } else if (pres != VK_SUCCESS) {
+        LOGE("vkQueuePresentKHR failed (%d)", static_cast<int>(pres));
+        if (pres == VK_ERROR_DEVICE_LOST) {
+            deviceLost_ = true;
+            lastError_ = L"Vulkan device lost";
+        }
     }
 
     curFrame_ = (curFrame_ + 1) % kMaxFramesInFlight;
@@ -2120,5 +2244,6 @@ void VkRenderer::clearSignal() {
     frameCount_ = 0;
     fgComputedForCurrent_ = false;
     flowComputedForCurrent_ = false;
+    flowFrames_ = 0;
     taaResetPending_ = true;
 }

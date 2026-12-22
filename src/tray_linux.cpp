@@ -1,8 +1,10 @@
 #include "tray_linux.h"
+#include "log.h"
 
 #include <systemd/sd-bus.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -19,6 +21,7 @@ enum MenuItemId : int32_t {
     ID_START_OS = 7,
     ID_SEP_2 = 8,
     ID_REFRESH = 9,
+    ID_RESET_USB = 11,
     ID_EXIT = 10,
 };
 
@@ -49,6 +52,7 @@ std::vector<MenuItemDesc> BuildMenuItems(const TrayMenuState& st) {
         { ID_START_OS,     "Start on Login (Tray Standby)",                           false, true,  st.startWithOs, true },
         { ID_SEP_2,        "",                                                        true,  false, false, true },
         { ID_REFRESH,      "Refresh Capture Device",                                  false, false, false, true },
+        { ID_RESET_USB,    "Reset Capture USB (Fix Wedged Link)",                     false, false, false, true },
         { ID_EXIT,         "Exit Switch2Play",                                        false, false, false, true },
     };
 }
@@ -223,6 +227,7 @@ struct TrayBusCallbacks {
             case ID_AUTO_STANDBY: self->onAction_(TrayAction::ToggleAutoStandby); break;
             case ID_START_OS:     self->onAction_(TrayAction::ToggleStartWithOs); break;
             case ID_REFRESH:      self->onAction_(TrayAction::RefreshDevices); break;
+            case ID_RESET_USB:    self->onAction_(TrayAction::ResetUsb); break;
             case ID_EXIT:         self->onAction_(TrayAction::Exit); break;
             default: break;
         }
@@ -514,9 +519,13 @@ bool LinuxTray::init(const uint32_t* argbPixels, int width, int height,
     }
 
     if (sd_bus_open_user(&bus_) < 0 || !bus_) {
+        LOGW("LinuxTray: sd_bus_open_user failed; continuing without tray icon");
         bus_ = nullptr;
         return false;
     }
+    // Cap synchronous D-Bus calls (e.g. RequestName / ReleaseName) so a hung
+    // session bus cannot freeze startup or shutdown for the 25s default timeout.
+    sd_bus_set_method_call_timeout(bus_, 1500000ULL);
 
     char nameBuf[96]{};
     std::snprintf(nameBuf, sizeof(nameBuf), "org.kde.StatusNotifierItem-%d-1", static_cast<int>(getpid()));
@@ -525,6 +534,7 @@ bool LinuxTray::init(const uint32_t* argbPixels, int width, int height,
     if (sd_bus_add_object_vtable(bus_, &sniSlot_, kSniPath, kSniIface, kSniVtable, this) < 0 ||
         sd_bus_add_object_vtable(bus_, &menuSlot_, kMenuPath, kMenuIface, kMenuVtable, this) < 0 ||
         sd_bus_request_name(bus_, serviceName_.c_str(), 0) < 0) {
+        LOGW("LinuxTray: failed to register D-Bus objects/name '%s'", serviceName_.c_str());
         shutdown();
         return false;
     }
@@ -536,11 +546,15 @@ bool LinuxTray::init(const uint32_t* argbPixels, int width, int height,
 
     registerWithWatcher();
 
-    // Give the watcher a brief window (up to 50 ms) to reply during startup
-    for (int i = 0; i < 10 && !available_; ++i) {
+    // Give the watcher a brief wall-clock window (up to 50 ms) to reply during startup
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (!available_ && std::chrono::steady_clock::now() < deadline) {
         poll();
         if (available_) break;
-        sd_bus_wait(bus_, 5000);
+        auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remUs <= 0) break;
+        sd_bus_wait(bus_, static_cast<uint64_t>(remUs < 5000 ? remUs : 5000));
     }
 
     return true;
@@ -558,7 +572,8 @@ void LinuxTray::registerWithWatcher() {
 
 void LinuxTray::poll() {
     if (!bus_) return;
-    while (sd_bus_process(bus_, nullptr) > 0) {
+    // Bound events processed per frame so a D-Bus flood cannot starve the UI loop.
+    for (int i = 0; i < 64 && sd_bus_process(bus_, nullptr) > 0; ++i) {
     }
 }
 
